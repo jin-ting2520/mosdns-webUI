@@ -7,7 +7,8 @@ This directory is a **vendored copy** of the mosdns fork used by this project.
 - Project custom features are carried as `patches/mosdns/0001-managed-dns-custom-features.patch`
   (dynamic rule engine, query audit, dynamic upstream registry, address-family plugin,
   dynamic domain sets, dynamic forwarding/ECS/cache runtime extensions, healthcheck command,
-  integration tests, and the small upstream-file adjustments required by them).
+  the `config_manager` plugin with in-process hot reload of the plugin graph while DNS
+  listeners stay bound, integration tests, and the small upstream-file adjustments required by them).
 
 ## Why vendored?
 

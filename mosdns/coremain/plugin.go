@@ -86,19 +86,24 @@ func GetPluginType(typ string) (PluginTypeInfo, bool) {
 	return info, ok
 }
 
-// newPlugin initializes a Plugin from c and adds it to mosdns.
-func (m *Mosdns) newPlugin(c PluginConfig) error {
+// newPlugin initializes a Plugin from c and adds it to the generation.
+func (m *Mosdns) newPlugin(gen *generation, c PluginConfig) (string, error) {
 	if len(c.Tag) == 0 {
-		c.Tag = fmt.Sprintf("anonymouse_%s_%d", c.Type, len(m.plugins))
+		for i := 0; ; i++ {
+			c.Tag = fmt.Sprintf("anonymous_%s_%d", c.Type, len(gen.plugins)+i)
+			if _, dup := gen.plugins[c.Tag]; !dup {
+				break
+			}
+		}
 	}
 
-	if _, dup := m.plugins[c.Tag]; dup {
-		return fmt.Errorf("duplicated plugin tag %s", c.Tag)
+	if _, dup := gen.plugins[c.Tag]; dup {
+		return "", fmt.Errorf("duplicated plugin tag %s", c.Tag)
 	}
 
 	typeInfo, ok := GetPluginType(c.Type)
 	if !ok {
-		return fmt.Errorf("plugin type %s not defined", c.Type)
+		return "", fmt.Errorf("plugin type %s not defined", c.Type)
 	}
 
 	args := typeInfo.NewArgs()
@@ -106,17 +111,18 @@ func (m *Mosdns) newPlugin(c PluginConfig) error {
 		args = c.Args
 	} else {
 		if err := utils.WeakDecode(c.Args, args); err != nil {
-			return fmt.Errorf("unable to decode plugin args: %w", err)
+			return "", fmt.Errorf("unable to decode plugin args: %w", err)
 		}
 	}
 
 	m.logger.Info("loading plugin", zap.String("tag", c.Tag), zap.String("type", c.Type))
-	p, err := typeInfo.NewPlugin(NewBP(c.Tag, m), args)
+	p, err := typeInfo.NewPlugin(newBPForGeneration(c.Tag, m, gen), args)
 	if err != nil {
-		return fmt.Errorf("failed to init plugin: %w", err)
+		return "", fmt.Errorf("failed to init plugin: %w", err)
 	}
-	m.plugins[c.Tag] = p
-	return nil
+	gen.plugins[c.Tag] = p
+	gen.createdTags = append(gen.createdTags, c.Tag)
+	return c.Tag, nil
 }
 
 // GetAllPluginTypes returns all plugin types which are configurable.
@@ -166,15 +172,18 @@ type BP struct {
 	tag string
 	m   *Mosdns
 	l   *zap.Logger
+	gen *generation
 }
 
-// NewBP creates a new BP. m MUST NOT nil.
+// NewBP creates a new BP bound to the active generation. m MUST NOT nil.
 func NewBP(tag string, m *Mosdns) *BP {
-	return &BP{
-		tag: tag,
-		l:   m.Logger().Named(tag),
-		m:   m,
-	}
+	return &BP{tag: tag, l: m.Logger().Named(tag), m: m, gen: m.current.Load()}
+}
+
+// newBPForGeneration creates a BP whose plugin graph references resolve against
+// the generation currently being built.
+func newBPForGeneration(tag string, m *Mosdns, gen *generation) *BP {
+	return &BP{tag: tag, l: m.Logger().Named(tag), m: m, gen: gen}
 }
 
 // L returns a non-nil logger.

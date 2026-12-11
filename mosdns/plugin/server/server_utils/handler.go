@@ -20,24 +20,37 @@
 package server_utils
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server_handler"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 )
 
+// NewHandler returns a handler that resolves the entry plugin from the active
+// plugin generation on every query. This keeps DNS listeners alive across
+// config hot reloads: only the plugin graph is rebuilt, the socket stays open.
 func NewHandler(bp *coremain.BP, entry string) (server.Handler, error) {
-	p := bp.M().GetPlugin(entry)
-	exec := sequence.ToExecutable(p)
-	if exec == nil {
-		return nil, fmt.Errorf("cannot find executable entry by tag %s", entry)
+	if !bp.M().EntryExists(entry) {
+		return nil, fmt.Errorf("cannot find entry plugin by tag %s", entry)
 	}
-
+	entryTag := entry
+	entryFn := sequence.ExecutableFunc(func(ctx context.Context, qCtx *query_context.Context) error {
+		handle := bp.M().AcquireEntry()
+		defer handle.Release()
+		p := handle.Get(entryTag)
+		exec := sequence.ToExecutable(p)
+		if exec == nil {
+			return fmt.Errorf("entry plugin %s is not executable in the active generation", entryTag)
+		}
+		return exec.Exec(ctx, qCtx)
+	})
 	handlerOpts := server_handler.EntryHandlerOpts{
 		Logger: bp.L(),
-		Entry:  exec,
+		Entry:  entryFn,
 	}
 	return server_handler.NewEntryHandler(handlerOpts), nil
 }

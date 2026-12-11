@@ -20,8 +20,42 @@
 package coremain
 
 import (
+	"bytes"
+	"fmt"
+
 	"github.com/IrineSistiana/mosdns/v5/mlog"
+	"github.com/go-viper/mapstructure/v2"
+	"github.com/spf13/viper"
 )
+
+// configDecoderOptions is shared by file loading and runtime reload so both
+// paths reject unknown/misspelled fields identically.
+func configDecoderOptions(cfg *mapstructure.DecoderConfig) {
+	cfg.ErrorUnused = true
+	cfg.TagName = "yaml"
+	cfg.WeaklyTypedInput = true
+}
+
+// ParseConfigBytes parses a mosdns YAML config from memory. Include files are
+// not resolved here; callers should use flattenConfig/ValidateConfigBytes or
+// ReloadFromFile which pass the config file directory as base.
+func ParseConfigBytes(data []byte) (*Config, error) {
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
+		return nil, fmt.Errorf("failed to read config: %w", err)
+	}
+	cfg := new(Config)
+	if err := v.Unmarshal(cfg, configDecoderOptions); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
+	}
+	return cfg, nil
+}
+
+// LoadConfigFile loads a config file using the same strict parsing as startup.
+func LoadConfigFile(path string) (*Config, string, error) {
+	return loadConfig(path)
+}
 
 type Config struct {
 	Log     mlog.LogConfig `yaml:"log"`

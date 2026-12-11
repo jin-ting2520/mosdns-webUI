@@ -57,6 +57,13 @@ plugins:
         no_log: 1201
         cache_hit: 2101
 
+  # 供 controller 读取 schema、校验并热重载本配置文件（保留 DNS 监听）。
+  - tag: config_manager
+    type: config_manager
+    args:
+      config_file: "${MOSDNS_CONFIG_FILE}"
+      auth_token_file: "${MOSDNS_TOKEN_FILE}"
+
   # Registry 原子管理任意上游组及其 ECS、缓存和调度运行时。
   - tag: dynamic_upstreams
     type: dynamic_upstream_registry

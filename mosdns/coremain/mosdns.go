@@ -20,55 +20,68 @@
 package coremain
 
 import (
-	"bytes"
-	"errors"
 	"fmt"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/safe_close"
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/collectors"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
-	"io"
-	"net/http"
-	"net/http/pprof"
 )
 
+// Mosdns is a running mosdns instance. Its plugin graph is a generation that
+// can be rebuilt atomically at runtime via Reload; DNS servers keep their
+// listeners and dispatch each query to the currently active generation.
 type Mosdns struct {
-	logger *zap.Logger // non-nil logger.
+	logger *zap.Logger
 
-	// Plugins
-	plugins map[string]any
+	// current is the active generation. building is non-nil only while a new
+	// generation is being constructed, so plugin Init code can resolve tags and
+	// metrics against the being-built graph.
+	current  atomic.Pointer[generation]
+	building atomic.Pointer[generation]
+	nextID   atomic.Uint64
+	reloadMu sync.Mutex
 
-	httpMux    *chi.Mux
-	metricsReg *prometheus.Registry
-	sc         *safe_close.SafeClose
+	sc *safe_close.SafeClose
+
+	// configPath is the last config file used by NewServer/ReloadFromFile.
+	configPath atomic.Value // string
+	started    time.Time
 }
 
-// NewMosdns initializes a mosdns instance and its plugins.
+// NewMosdns initializes a mosdns instance and its plugin graph (generation 1).
 func NewMosdns(cfg *Config) (*Mosdns, error) {
-	// Init logger.
 	lg, err := mlog.NewLogger(cfg.Log)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init logger: %w", err)
 	}
 
 	m := &Mosdns{
-		logger:     lg,
-		plugins:    make(map[string]any),
-		httpMux:    chi.NewRouter(),
-		metricsReg: newMetricsReg(),
-		sc:         safe_close.NewSafeClose(),
+		logger:  lg,
+		sc:      safe_close.NewSafeClose(),
+		started: time.Now(),
 	}
-	// This must be called after m.httpMux and m.metricsReg been set.
-	m.initHttpMux()
+	// The initial generation owns the DNS servers/listeners.
+	gen, err := m.buildGeneration(cfg, "", nil, true)
+	if err != nil {
+		m.sc.SendCloseSignal(err)
+		_ = m.sc.WaitClosed()
+		return nil, err
+	}
+	m.current.Store(gen)
+	m.logger.Info("main plugin generation loaded", zap.Uint64("generation", gen.id), zap.Int("plugins", len(gen.plugins)))
 
-	// Start http api server
+	// Start the internal API http server. Its handler follows the active
+	// generation, so plugin APIs from a reloaded generation are served too.
 	if httpAddr := cfg.API.HTTP; len(httpAddr) > 0 {
 		httpServer := &http.Server{
 			Addr:    httpAddr,
-			Handler: m.httpMux,
+			Handler: http.HandlerFunc(m.serveAPI),
 		}
 		m.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
 			defer done()
@@ -86,159 +99,197 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 		})
 	}
 
-	// Load plugins.
-
-	// Close all plugins on signal.
-	// From here, call m.sc.SendCloseSignal() if any plugin failed to load.
+	// Close plugins on shutdown.
 	m.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
 		go func() {
 			defer done()
 			<-closeSignal
 			m.logger.Info("starting shutdown sequences")
-			for tag, p := range m.plugins {
-				if closer, _ := p.(io.Closer); closer != nil {
-					m.logger.Info("closing plugin", zap.String("tag", tag))
-					_ = closer.Close()
-				}
+			if current := m.current.Load(); current != nil {
+				current.shutdown(m.logger)
 			}
 			m.logger.Info("all plugins were closed")
 		}()
 	})
-
-	// Preset plugins
-	if err := m.loadPresetPlugins(); err != nil {
-		m.sc.SendCloseSignal(err)
-		_ = m.sc.WaitClosed()
-		return nil, err
-	}
-	// Plugins from config.
-	if err := m.loadPluginsFromCfg(cfg, 0); err != nil {
-		m.sc.SendCloseSignal(err)
-		_ = m.sc.WaitClosed()
-		return nil, err
-	}
-	m.logger.Info("all plugins are loaded")
 
 	return m, nil
 }
 
 // NewTestMosdnsWithPlugins returns a mosdns instance for testing.
 func NewTestMosdnsWithPlugins(p map[string]any) *Mosdns {
-	return &Mosdns{
-		logger:     mlog.Nop(),
-		httpMux:    chi.NewRouter(),
-		plugins:    p,
-		metricsReg: newMetricsReg(),
-		sc:         safe_close.NewSafeClose(),
+	m := &Mosdns{
+		logger:  mlog.Nop(),
+		sc:      safe_close.NewSafeClose(),
+		started: time.Now(),
 	}
+	gen := newGeneration(m.nextID.Add(1))
+	if p == nil {
+		p = make(map[string]any)
+	}
+	// Tests may add plugins to the map after constructing the Mosdns instance.
+	gen.plugins = p
+	m.current.Store(gen)
+	return m
 }
 
-func (m *Mosdns) GetSafeClose() *safe_close.SafeClose {
-	return m.sc
-}
+func (m *Mosdns) GetSafeClose() *safe_close.SafeClose { return m.sc }
 
-// CloseWithErr is a shortcut for m.sc.SendCloseSignal
-func (m *Mosdns) CloseWithErr(err error) {
-	m.sc.SendCloseSignal(err)
-}
+// CloseWithErr is a shortcut for m.sc.SendCloseSignal.
+func (m *Mosdns) CloseWithErr(err error) { m.sc.SendCloseSignal(err) }
 
 // Logger returns a non-nil logger.
-func (m *Mosdns) Logger() *zap.Logger {
-	return m.logger
+func (m *Mosdns) Logger() *zap.Logger { return m.logger }
+
+// GetPlugin returns a plugin of the currently active generation. During a
+// reload build it resolves against the being-built generation.
+func (m *Mosdns) GetPlugin(tag string) any {
+	if building := m.building.Load(); building != nil {
+		return building.plugins[tag]
+	}
+	if current := m.current.Load(); current != nil {
+		return current.plugins[tag]
+	}
+	return nil
 }
 
-// GetPlugin returns a plugin.
-func (m *Mosdns) GetPlugin(tag string) any {
-	return m.plugins[tag]
+// EntryExists reports whether tag exists in the active (or being-built)
+// generation. Server plugins use it during Init to fail fast instead of
+// discovering a bad entry on the first query.
+func (m *Mosdns) EntryExists(tag string) bool {
+	if building := m.building.Load(); building != nil {
+		_, ok := building.plugins[tag]
+		return ok
+	}
+	if current := m.current.Load(); current != nil {
+		_, ok := current.plugins[tag]
+		return ok
+	}
+	return false
 }
 
 // GetMetricsReg returns a prometheus.Registerer with a prefix of "mosdns_"
+// bound to the being-built or active generation.
 func (m *Mosdns) GetMetricsReg() prometheus.Registerer {
-	return prometheus.WrapRegistererWithPrefix("mosdns_", m.metricsReg)
+	if building := m.building.Load(); building != nil {
+		return prometheus.WrapRegistererWithPrefix("mosdns_", building.metricsReg)
+	}
+	if current := m.current.Load(); current != nil {
+		return prometheus.WrapRegistererWithPrefix("mosdns_", current.metricsReg)
+	}
+	return prometheus.WrapRegistererWithPrefix("mosdns_", prometheus.NewRegistry())
 }
 
+// GetAPIRouter returns the API router of the active generation. Mutating it
+// after the generation was published is not supported.
 func (m *Mosdns) GetAPIRouter() *chi.Mux {
-	return m.httpMux
+	if building := m.building.Load(); building != nil {
+		return building.mux
+	}
+	if current := m.current.Load(); current != nil {
+		return current.mux
+	}
+	return chi.NewRouter()
 }
 
+// RegPluginAPI mounts a plugin API into the generation currently being built
+// (plugin Init time) or the active generation as a fallback.
 func (m *Mosdns) RegPluginAPI(tag string, mux *chi.Mux) {
-	m.httpMux.Mount("/plugins/"+tag, mux)
+	if building := m.building.Load(); building != nil {
+		building.mux.Mount("/plugins/"+tag, mux)
+		return
+	}
+	if current := m.current.Load(); current != nil {
+		current.mux.Mount("/plugins/"+tag, mux)
+	}
 }
 
-func newMetricsReg() *prometheus.Registry {
-	reg := prometheus.NewRegistry()
-	reg.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	reg.MustRegister(collectors.NewGoCollector())
-	return reg
+// serveAPI dispatches API requests to the active generation while holding its
+// read lock so a reload cannot close plugin API handlers mid-request.
+func (m *Mosdns) serveAPI(w http.ResponseWriter, r *http.Request) {
+	for attempt := 0; attempt < 3; attempt++ {
+		gen := m.current.Load()
+		if gen == nil {
+			http.Error(w, "mosdns is not ready", http.StatusServiceUnavailable)
+			return
+		}
+		gen.mu.RLock()
+		if gen.closed {
+			gen.mu.RUnlock()
+			continue
+		}
+		gen.mux.ServeHTTP(w, r)
+		gen.mu.RUnlock()
+		return
+	}
+	http.Error(w, "mosdns is reloading", http.StatusServiceUnavailable)
 }
 
-// initHttpMux initializes api entries. It MUST be called after m.metricsReg being initialized.
-func (m *Mosdns) initHttpMux() {
-	// Register metrics.
-	m.httpMux.Method(http.MethodGet, "/metrics", promhttp.HandlerFor(m.metricsReg, promhttp.HandlerOpts{}))
+// EntryHandle pins the active generation for the duration of one DNS query.
+// DNS server handlers get the entry plugin from it. It must be released.
+type EntryHandle struct {
+	m   *Mosdns
+	gen *generation
+}
 
-	// Register pprof.
-	m.httpMux.Route("/debug/pprof", func(r chi.Router) {
-		r.Get("/*", pprof.Index)
-		r.Get("/cmdline", pprof.Cmdline)
-		r.Get("/profile", pprof.Profile)
-		r.Get("/symbol", pprof.Symbol)
-		r.Get("/trace", pprof.Trace)
-	})
+func (m *Mosdns) AcquireEntry() *EntryHandle { return &EntryHandle{m: m} }
 
-	// A helper page for invalid request.
-	invalidApiReqHelper := func(w http.ResponseWriter, req *http.Request) {
-		b := new(bytes.Buffer)
-		_, _ = fmt.Fprintf(b, "Invalid request %s %s\n\n", req.Method, req.RequestURI)
-		b.WriteString("Available api urls:\n")
-		_ = chi.Walk(m.httpMux, func(method string, route string, handler http.Handler, middlewares ...func(http.Handler) http.Handler) error {
-			b.WriteString(method)
-			b.WriteByte(' ')
-			b.WriteString(route)
-			b.WriteByte('\n')
+// Get returns the entry plugin. It retries if the generation was retired
+// between the pointer load and the lock acquisition.
+func (h *EntryHandle) Get(tag string) any {
+	for attempt := 0; attempt < 3; attempt++ {
+		gen := h.m.current.Load()
+		if gen == nil {
 			return nil
-		})
-		_, _ = w.Write(b.Bytes())
-	}
-	m.httpMux.NotFound(invalidApiReqHelper)
-	m.httpMux.MethodNotAllowed(invalidApiReqHelper)
-}
-
-func (m *Mosdns) loadPresetPlugins() error {
-	for tag, f := range LoadNewPersetPluginFuncs() {
-		p, err := f(NewBP(tag, m))
-		if err != nil {
-			return fmt.Errorf("failed to init preset plugin %s, %w", tag, err)
 		}
-		m.plugins[tag] = p
+		gen.mu.RLock()
+		if gen.closed {
+			gen.mu.RUnlock()
+			continue
+		}
+		h.gen = gen
+		return gen.plugins[tag]
 	}
 	return nil
 }
 
-// loadPluginsFromCfg loads plugins from this config. It follows include first.
-func (m *Mosdns) loadPluginsFromCfg(cfg *Config, includeDepth int) error {
-	const maxIncludeDepth = 8
-	if includeDepth > maxIncludeDepth {
-		return errors.New("maximum include depth reached")
+// Release releases the generation read lock.
+func (h *EntryHandle) Release() {
+	if h.gen != nil {
+		h.gen.mu.RUnlock()
+		h.gen = nil
 	}
-	includeDepth++
-
-	// Follow include first.
-	for _, s := range cfg.Include {
-		subCfg, path, err := loadConfig(s)
-		if err != nil {
-			return fmt.Errorf("failed to read config from %s, %w", s, err)
-		}
-		m.logger.Info("load config", zap.String("file", path))
-		if err := m.loadPluginsFromCfg(subCfg, includeDepth); err != nil {
-			return fmt.Errorf("failed to load config from %s, %w", s, err)
-		}
-	}
-
-	for i, pc := range cfg.Plugins {
-		if err := m.newPlugin(pc); err != nil {
-			return fmt.Errorf("failed to init plugin #%d %s, %w", i, pc.Tag, err)
-		}
-	}
-	return nil
 }
+
+// GenerationInfo is a read-only snapshot of the active generation.
+type GenerationInfo struct {
+	Generation       uint64 `json:"generation"`
+	PluginCount      int    `json:"plugin_count"`
+	ServerCount      int    `json:"server_count"`
+	CreatedAtUnixMS  int64  `json:"created_at_unix_ms"`
+	LastReloadUnixMS int64  `json:"last_reload_unix_ms"`
+}
+
+// GenerationInfo returns the active generation metadata.
+func (m *Mosdns) GenerationInfo() GenerationInfo {
+	gen := m.current.Load()
+	if gen == nil {
+		return GenerationInfo{}
+	}
+	gen.mu.RLock()
+	defer gen.mu.RUnlock()
+	return GenerationInfo{
+		Generation:       gen.id,
+		PluginCount:      len(gen.plugins) - len(gen.serverTags) - len(gen.presetTags),
+		ServerCount:      len(gen.serverTags),
+		CreatedAtUnixMS:  gen.createdAt.UnixMilli(),
+		LastReloadUnixMS: gen.createdAt.UnixMilli(),
+	}
+}
+
+// ConfigPath returns the last config file path successfully loaded/reloaded.
+func (m *Mosdns) ConfigPath() string {
+	value, _ := m.configPath.Load().(string)
+	return value
+}
+
+func (m *Mosdns) setConfigPath(path string) { m.configPath.Store(path) }

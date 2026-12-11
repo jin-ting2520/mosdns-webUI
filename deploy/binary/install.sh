@@ -12,12 +12,14 @@ getent group mosdns-manager >/dev/null || groupadd --system mosdns-manager
 id -u mosdns >/dev/null 2>&1 || useradd --system --gid mosdns-manager --home-dir /var/lib/mosdns --shell /usr/sbin/nologin mosdns
 id -u mosdns-controller >/dev/null 2>&1 || useradd --system --gid mosdns-manager --home-dir /var/lib/mosdns-controller --shell /usr/sbin/nologin mosdns-controller
 
-install -d -o root -g mosdns-manager -m 0750 /etc/mosdns-manager /etc/mosdns-manager/mosdns /etc/mosdns-manager/mosdns/rules
+# The mosdns service owns its managed config file (hot reload writes it), so the
+# directory is group-writable for the shared mosdns-manager group.
+install -d -o root -g mosdns-manager -m 0770 /etc/mosdns-manager /etc/mosdns-manager/mosdns /etc/mosdns-manager/mosdns/rules
 install -d -o mosdns -g mosdns-manager -m 0750 /var/lib/mosdns
 install -d -o mosdns-controller -g mosdns-manager -m 0750 /var/lib/mosdns-controller
 install -m 0755 "${package_dir}/bin/mosdns" /usr/local/bin/mosdns
 install -m 0755 "${package_dir}/bin/controller" /usr/local/bin/controller
-install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/mosdns/config.yaml" /etc/mosdns-manager/mosdns/config.yaml
+install -o root -g mosdns-manager -m 0660 "${package_dir}/etc/mosdns/config.yaml" /etc/mosdns-manager/mosdns/config.yaml
 install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/controller/config.yaml" /etc/mosdns-manager/controller.yaml
 install -m 0644 "${package_dir}/systemd/mosdns.service" /etc/systemd/system/mosdns.service
 install -m 0644 "${package_dir}/systemd/mosdns-controller.service" /etc/systemd/system/mosdns-controller.service

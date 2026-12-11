@@ -9,6 +9,7 @@
 - 每个上游组使用独立缓存，黑名单检查位于缓存之前。
 - 查询审计、SQLite 统计、SSE 实时查询流，以及每次实际采纳响应的 `upstream_tag`。
 - controller 不可用时，mosdns 仍使用最近成功持久化的规则快照继续解析。
+- mosdns 配置 schema 由插件参数反射生成，可通过受 token 保护的内部 API 校验并**热重载**（保留 DNS 监听，仅重建插件图）。
 - 管理员 session、CSRF 防护、内部 Bearer Token 和非 root 容器部署。
 
 

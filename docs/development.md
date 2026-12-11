@@ -4,6 +4,21 @@
 
 `mosdns/` 是随仓库分发的 vendored 源码：官方 `IrineSistiana/mosdns` `main` commit `9cfb7ce`（v5.3.4 之后）+ 本项目自定义插件。对应上游 commit 记录在 `mosdns/UPSTREAM_COMMIT`，定制改动补丁为 `patches/mosdns/0001-managed-dns-custom-features.patch`；升级上游的完整流程见 [mosdns/UPSTREAM.md](../mosdns/UPSTREAM.md)。升级前必须更新兼容性报告并运行对应契约测试。
 
+## 配置热重载
+
+`mosdns/plugin/executable/config_manager` 提供以下受共享 Bearer Token 保护的内部 API：
+
+| 路径 | 方法 | 用途 |
+|---|---|---|
+| `/plugins/config_manager/schema` | GET | 反射所有插件 Args 类型生成 JSON 配置 schema |
+| `/plugins/config_manager/status` | GET | 当前插件 generation、配置文件、最近一次重载结果 |
+| `/plugins/config_manager/current` | GET | 读取当前配置文件内容和 sha256 |
+| `/plugins/config_manager/validate` | POST | 校验完整 YAML（构建临时 generation 后丢弃，不发布） |
+| `/plugins/config_manager/apply` | POST | 校验 → 原子写配置文件 → 热重载（失败自动回滚文件） |
+| `/plugins/config_manager/reload` | POST | 重新加载磁盘上的配置文件 |
+
+热重载会保留所有 DNS 监听 socket，只重建非 server 插件；`udp_server`/`tcp_server`/`http_server`/`quic_server` 的监听配置变更会返回 `SERVER_CONFIG_CHANGED`，需要重启进程生效。`coremain` 的 generation 测试覆盖了插件关闭、校验不发布、监听变更拒绝等场景。
+
 ## 构建与测试
 
 先安装 WebUI 依赖，然后运行：

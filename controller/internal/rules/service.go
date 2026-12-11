@@ -483,6 +483,9 @@ func (s *Service) publish(ctx context.Context, rules []Rule, adminID int64, requ
 	if _, err = s.store.DB().ExecContext(ctx, `INSERT INTO rule_versions(version,schema_version,checksum,status,previous_version,rollback_from_version,rule_count,regexp_rule_count,snapshot_json,rules_json,created_by,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, version, 5, snapshot.Checksum, statusPending, current, nullableVersion(rollbackFrom), v.RuleCount, regexpCount(snapshot.Rules), encoded, encodedRules, nullableAdminID(adminID), v.CreatedAtMS); err != nil {
 		return Version{}, err
 	}
+	// Validate 请求不能携带本地计算出的 checksum：两端的 canonical 排序/规范化细节
+	// 可能不同，携带本地值会让插件在编译前直接拒绝。留空后由插件返回权威 checksum。
+	snapshot.Checksum = ""
 	validation, err := s.mosdns.Validate(ctx, snapshot)
 	if err == nil && !validation.Valid {
 		err = errors.New("mosdns rejected snapshot")

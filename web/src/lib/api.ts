@@ -87,6 +87,7 @@ export interface GeodataCategory { code: string; count: number }
 export interface GeodataDatasetStatus { name: string; source_url: string; content_sha256: string; size_bytes: number; updated_at_ms: number; categories: GeodataCategory[]; error?: string }
 export interface GeodataSettings { enabled: boolean; update_hour: number; geoip_type: 'full' | 'lite'; github_proxy: string; geosite_url: string; geoip_url: string; refresh_ad_sources: boolean }
 export interface GeodataStatus { settings: GeodataSettings; datasets: Record<string, GeodataDatasetStatus>; updating: boolean; progress?: string; last_error?: string }
+export interface SubscriptionEditInput { name: string; source_url?: string; codes?: string[]; refresh_interval_seconds?: number; enabled?: boolean; upstream_group_id?: string; priority?: number; expected_upstream_registry_version?: number }
 export interface LocalSubscriptionInput { name?: string; codes: string[]; upstream_group_id: string; priority: number; expected_upstream_registry_version: number; refresh_interval_seconds?: number; enabled?: boolean }
 
 export const api = {
@@ -114,6 +115,20 @@ export const api = {
   createRuleSubscription: (input: RuleSubscriptionInput) => request<{ subscription: RuleSubscription; version: Version }>('/rule-subscriptions', { method: 'POST', body: JSON.stringify(input) }),
   uploadRuleSubscription: (input: Omit<RuleSubscriptionInput, 'source_url'>, file: File) => { const body = new FormData(); body.append('category', input.category); body.append('action', input.action); body.append('name', input.name); body.append('format', input.format ?? 'text'); if (input.dat_code) body.append('dat_code', input.dat_code); body.append('refresh_interval_seconds', String(input.refresh_interval_seconds)); body.append('enabled', String(input.enabled)); if (input.upstream_group_id) body.append('upstream_group_id', input.upstream_group_id); if (input.priority !== undefined) body.append('priority', String(input.priority)); if (input.expected_upstream_registry_version !== undefined) body.append('expected_upstream_registry_version', String(input.expected_upstream_registry_version)); body.append('file', file); return request<{ subscription: RuleSubscription; version: Version }>('/rule-subscriptions/upload', { method: 'POST', body }) },
   updateRuleSubscription: (id: number, enabled: boolean) => request<{ subscription: RuleSubscription; version: Version }>(`/rule-subscriptions/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
+  editRuleSubscription: (id: number, input: SubscriptionEditInput) => request<{ subscription: RuleSubscription; version: Version }>(`/rule-subscriptions/${id}`, { method: 'PUT', body: JSON.stringify(input) }),
+  editRuleSubscriptionUpload: (id: number, input: SubscriptionEditInput, file: File) => {
+    const body = new FormData()
+    body.append('name', input.name)
+    if (input.source_url) body.append('source_url', input.source_url)
+    if (input.codes?.length) body.append('codes', input.codes.join(','))
+    if (input.refresh_interval_seconds) body.append('refresh_interval_seconds', String(input.refresh_interval_seconds))
+    if (input.upstream_group_id) body.append('upstream_group_id', input.upstream_group_id)
+    if (input.priority !== undefined) body.append('priority', String(input.priority))
+    if (input.expected_upstream_registry_version !== undefined) body.append('expected_upstream_registry_version', String(input.expected_upstream_registry_version))
+    if (input.enabled !== undefined) body.append('enabled', String(input.enabled))
+    body.append('file', file)
+    return request<{ subscription: RuleSubscription; version: Version }>(`/rule-subscriptions/${id}`, { method: 'PUT', body })
+  },
   updateRuleSubscriptionBinding: (id: number, input: SubscriptionBindingInput) => request<{ subscription: RuleSubscription; version: Version }>(`/rule-subscriptions/${id}/binding`, { method: 'PUT', body: JSON.stringify(input) }),
   refreshRuleSubscription: (id: number) => request<{ subscription: RuleSubscription; version?: Version }>(`/rule-subscriptions/${id}/refresh`, { method: 'POST', body: '{}' }),
   deleteRuleSubscription: (id: number) => request<Version>(`/rule-subscriptions/${id}`, { method: 'DELETE' }),

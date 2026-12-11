@@ -336,6 +336,212 @@ func (s *Service) ManagedSubscriptions(ctx context.Context, dataset string) ([]S
 	return out, nil
 }
 
+// SubscriptionUpdateInput is the editable metadata/content of a subscription.
+type SubscriptionUpdateInput struct {
+	Name                            string `json:"name"`
+	SourceURL                       string `json:"source_url"`
+	DATCode                         string `json:"dat_code"`
+	RefreshIntervalSeconds          int    `json:"refresh_interval_seconds"`
+	Enabled                         *bool  `json:"enabled,omitempty"`
+	UpstreamGroupID                 string `json:"upstream_group_id,omitempty"`
+	Priority                        *int   `json:"priority,omitempty"`
+	ExpectedUpstreamRegistryVersion uint64 `json:"expected_upstream_registry_version,omitempty"`
+}
+
+// GetSubscription returns one subscription by id.
+func (s *Service) GetSubscription(ctx context.Context, id int64) (Subscription, error) {
+	return s.subscription(ctx, id)
+}
+
+// UpdateSubscription edits an existing subscription in place. URL subscriptions
+// re-download when the URL changes; uploaded subscriptions replace content when
+// fileBody is provided; managed GeoSet subscriptions use the patterns extracted
+// from the saved database. The route binding can be edited at the same time.
+func (s *Service) UpdateSubscription(ctx context.Context, id int64, input SubscriptionUpdateInput, fileBody []byte, patterns []string, adminID int64, requestID, ip string) (Subscription, Version, error) {
+	s.bindings.Lock()
+	defer s.bindings.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, err := s.subscription(ctx, id)
+	if err != nil {
+		return Subscription{}, Version{}, err
+	}
+
+	name := truncateRunes(input.Name, 128)
+	if name == "" {
+		name = current.Name
+	}
+	if name == "" {
+		return Subscription{}, Version{}, errors.New("subscription name must contain 1..128 characters")
+	}
+	interval := input.RefreshIntervalSeconds
+	if interval <= 0 {
+		interval = current.RefreshIntervalSeconds
+	}
+	enabled := current.Enabled
+	if input.Enabled != nil {
+		enabled = *input.Enabled
+	}
+	datCode := strings.TrimSpace(input.DATCode)
+	if datCode == "" {
+		datCode = current.DATCode
+	}
+	sourceURL := current.SourceURL
+	contentChecksum := ""
+	ruleCount := current.RuleCount
+	lastChecked := current.LastCheckedAtMS
+	lastSuccess := current.LastSuccessAtMS
+	lastError := current.LastError
+	var domainsJSON []byte
+	if err := s.store.DB().QueryRowContext(ctx, `SELECT content_checksum,domains_json,source_url FROM rule_subscriptions WHERE id=?`, id).Scan(&contentChecksum, &domainsJSON, &sourceURL); err != nil {
+		return Subscription{}, Version{}, err
+	}
+
+	now := time.Now().UnixMilli()
+	if now <= current.UpdatedAtMS {
+		now = current.UpdatedAtMS + 1
+	}
+
+	// Resolve new content.
+	switch {
+	case current.ManagedDataset == "geosite":
+		if len(patterns) == 0 {
+			return Subscription{}, Version{}, errors.New("selected geosite categories contain no usable domains")
+		}
+		data, err := json.Marshal(patterns)
+		if err != nil {
+			return Subscription{}, Version{}, err
+		}
+		domainsJSON = data
+		contentChecksum = checksum(data)
+		ruleCount = len(patterns)
+		lastChecked, lastSuccess, lastError = now, now, ""
+	case current.Kind == "url":
+		newURL := strings.TrimSpace(input.SourceURL)
+		if newURL == "" {
+			newURL = current.SourceURL
+		}
+		if newURL != current.SourceURL {
+			body, normalizedURL, err := s.downloadSubscription(ctx, newURL)
+			if err != nil {
+				return Subscription{}, Version{}, err
+			}
+			parsed, err := parseSubscriptionBody(body, current.Format, datCode)
+			if err != nil {
+				return Subscription{}, Version{}, err
+			}
+			sourceURL = normalizedURL
+			domainsJSON, err = json.Marshal(parsed)
+			if err != nil {
+				return Subscription{}, Version{}, err
+			}
+			contentChecksum = checksum(body)
+			ruleCount = len(parsed)
+			lastChecked, lastSuccess, lastError = now, now, ""
+		}
+	case current.Kind == "upload":
+		if len(fileBody) > 0 {
+			parsed, err := parseSubscriptionBody(fileBody, current.Format, datCode)
+			if err != nil {
+				return Subscription{}, Version{}, err
+			}
+			domainsJSON, err = json.Marshal(parsed)
+			if err != nil {
+				return Subscription{}, Version{}, err
+			}
+			contentChecksum = checksum(fileBody)
+			ruleCount = len(parsed)
+			lastChecked, lastSuccess, lastError = now, now, ""
+		}
+	}
+
+	// Validate the route binding, ignoring this subscription's old priority.
+	groupID := strings.TrimSpace(input.UpstreamGroupID)
+	priority := 0
+	if input.Priority != nil {
+		priority = *input.Priority
+	} else if current.Binding != nil {
+		priority = current.Binding.Priority
+	}
+	if current.Category == "route" {
+		if groupID == "" && current.Binding != nil {
+			groupID = current.Binding.UpstreamGroupID
+		}
+		if groupID == "" {
+			return Subscription{}, Version{}, errors.New("upstream_group_id is required for route subscriptions")
+		}
+		if err := s.validateBinding(ctx, groupID, priority, input.ExpectedUpstreamRegistryVersion, id); err != nil {
+			return Subscription{}, Version{}, err
+		}
+	}
+
+	var previousChecksum string
+	var previousDomains []byte
+	var previousSourceURL, previousName, previousDATCode string
+	var previousInterval int
+	var previousEnabled bool
+	var previousRuleCount int
+	var previousLastChecked, previousLastSuccess int64
+	var previousLastError string
+	if err := s.store.DB().QueryRowContext(ctx, `SELECT content_checksum,domains_json,source_url,name,dat_code,refresh_interval_seconds,enabled,rule_count,last_checked_at_ms,last_success_at_ms,last_error FROM rule_subscriptions WHERE id=?`, id).Scan(&previousChecksum, &previousDomains, &previousSourceURL, &previousName, &previousDATCode, &previousInterval, &previousEnabled, &previousRuleCount, &previousLastChecked, &previousLastSuccess, &previousLastError); err != nil {
+		return Subscription{}, Version{}, err
+	}
+	var previousBinding *SubscriptionBinding
+	var bindingID int64
+	var bindingGroup string
+	var bindingPriority int
+	var bindingCreated, bindingUpdated int64
+	err = s.store.DB().QueryRowContext(ctx, `SELECT id,upstream_group_id,priority,created_at_ms,updated_at_ms FROM subscription_bindings WHERE subscription_id=?`, id).Scan(&bindingID, &bindingGroup, &bindingPriority, &bindingCreated, &bindingUpdated)
+	if err == nil {
+		previousBinding = &SubscriptionBinding{ID: bindingID, UpstreamGroupID: bindingGroup, Priority: bindingPriority, createdAtMS: bindingCreated, updatedAtMS: bindingUpdated}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return Subscription{}, Version{}, err
+	}
+
+	restore := func() error {
+		_, restoreErr := s.store.DB().ExecContext(ctx, `UPDATE rule_subscriptions SET name=?,source_url=?,dat_code=?,refresh_interval_seconds=?,enabled=?,content_checksum=?,rule_count=?,last_checked_at_ms=?,last_success_at_ms=?,last_error=?,updated_at_ms=?,domains_json=? WHERE id=?`, previousName, previousSourceURL, previousDATCode, previousInterval, previousEnabled, previousChecksum, previousRuleCount, previousLastChecked, previousLastSuccess, previousLastError, current.UpdatedAtMS, previousDomains, id)
+		if restoreErr != nil {
+			return restoreErr
+		}
+		_, restoreErr = s.store.DB().ExecContext(ctx, `DELETE FROM subscription_bindings WHERE subscription_id=?`, id)
+		if restoreErr != nil || previousBinding == nil {
+			return restoreErr
+		}
+		_, restoreErr = s.store.DB().ExecContext(ctx, `INSERT INTO subscription_bindings(id,subscription_id,upstream_group_id,priority,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?)`, previousBinding.ID, id, previousBinding.UpstreamGroupID, previousBinding.Priority, previousBinding.createdAtMS, previousBinding.updatedAtMS)
+		return restoreErr
+	}
+
+	if _, err := s.store.DB().ExecContext(ctx, `UPDATE rule_subscriptions SET name=?,source_url=?,dat_code=?,refresh_interval_seconds=?,enabled=?,content_checksum=?,rule_count=?,last_checked_at_ms=?,last_success_at_ms=?,last_error=?,updated_at_ms=?,domains_json=? WHERE id=?`, name, sourceURL, datCode, interval, enabled, contentChecksum, ruleCount, lastChecked, lastSuccess, lastError, now, domainsJSON, id); err != nil {
+		return Subscription{}, Version{}, err
+	}
+	if current.Category == "route" {
+		if previousBinding != nil {
+			if _, err := s.store.DB().ExecContext(ctx, `UPDATE subscription_bindings SET upstream_group_id=?,priority=?,updated_at_ms=? WHERE subscription_id=?`, groupID, priority, now, id); err != nil {
+				_ = restore()
+				return Subscription{}, Version{}, err
+			}
+		} else if _, err := s.store.DB().ExecContext(ctx, `INSERT INTO subscription_bindings(subscription_id,upstream_group_id,priority,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?)`, id, groupID, priority, now, now); err != nil {
+			_ = restore()
+			return Subscription{}, Version{}, err
+		}
+	}
+
+	all, err := s.allRules(ctx)
+	if err != nil {
+		return Subscription{}, Version{}, s.restoreSubscriptionMutation(ctx, Version{}, err, restore)
+	}
+	version, err := s.publish(ctx, all, adminID, requestID, ip, 0)
+	if err != nil {
+		mutationErr := s.restoreSubscriptionMutation(ctx, version, err, restore)
+		if errors.Is(mutationErr, mosdnsclient.ErrUnknown) {
+			item, getErr := s.subscription(ctx, id)
+			return item, version, errors.Join(mutationErr, getErr)
+		}
+		return Subscription{}, version, mutationErr
+	}
+	item, err := s.subscription(ctx, id)
+	return item, version, err
+}
 func (s *Service) RefreshSubscription(ctx context.Context, id int64, adminID int64, requestID, ip string) (Subscription, *Version, error) {
 	item, err := s.subscription(ctx, id)
 	if err != nil {

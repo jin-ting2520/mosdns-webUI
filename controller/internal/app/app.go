@@ -40,19 +40,19 @@ import (
 )
 
 type App struct {
-	logger  *slog.Logger
-	config  config.Config
-	store   *storage.Store
-	auth    *auth.Service
-	limiter *auth.LoginLimiter
-	rules   *rules.Service
-	ingest  *queryingest.Service
-	ops     *operations.Service
+	logger       *slog.Logger
+	config       config.Config
+	store        *storage.Store
+	auth         *auth.Service
+	limiter      *auth.LoginLimiter
+	rules        *rules.Service
+	ingest       *queryingest.Service
+	ops          *operations.Service
 	mosdnsConfig *mosdnsconfig.Service
-	ipPref  *ippref.Service
-	geodata *geodata.Service
-	redirect *netredirect.Manager
-	systemctl *systemctl.Manager
+	ipPref       *ippref.Service
+	geodata      *geodata.Service
+	redirect     *netredirect.Manager
+	systemctl    *systemctl.Manager
 
 	maintenanceDone chan struct{}
 	maintenanceOnce sync.Once
@@ -112,6 +112,7 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Post("/rule-subscriptions", a.requireCSRF(a.createSubscription))
 			protected.Post("/rule-subscriptions/upload", a.requireCSRF(a.uploadSubscription))
 			protected.Patch("/rule-subscriptions/{id}", a.requireCSRF(a.updateSubscription))
+			protected.Put("/rule-subscriptions/{id}", a.requireCSRF(a.editSubscription))
 			protected.Put("/rule-subscriptions/{id}/binding", a.requireCSRF(a.updateSubscriptionBinding))
 			protected.Post("/rule-subscriptions/{id}/refresh", a.requireCSRF(a.refreshSubscription))
 			protected.Delete("/rule-subscriptions/{id}", a.requireCSRF(a.deleteSubscription))
@@ -233,7 +234,7 @@ func (a *App) purgeExpiredSessions() {
 		a.logger.Warn("purge expired sessions failed", "error", err)
 	}
 }
-func (a *App) RefreshSubscriptions(ctx context.Context)   { a.rules.RefreshDue(ctx) }
+func (a *App) RefreshSubscriptions(ctx context.Context) { a.rules.RefreshDue(ctx) }
 
 func (a *App) ready(w http.ResponseWriter, r *http.Request) {
 	if err := a.store.DB().PingContext(r.Context()); err != nil {
@@ -836,7 +837,8 @@ func (a *App) probeUpstreamPipeline(w http.ResponseWriter, r *http.Request) {
 	writeData(w, r, http.StatusOK, result)
 }
 
-func (a *App) restartMosdns(w http.ResponseWriter, r *http.Request) {	admin := r.Context().Value(adminKey).(auth.Admin)
+func (a *App) restartMosdns(w http.ResponseWriter, r *http.Request) {
+	admin := r.Context().Value(adminKey).(auth.Admin)
 	if err := a.systemctl.Restart(r.Context()); err != nil {
 		a.logger.Error("restart mosdns failed", "error", err)
 		if auditErr := a.ops.Audit(r.Context(), admin.ID, "restart", "mosdns", systemctl.MosdnsUnit, requestID(r), remoteIP(r), "failed", "RESTART_FAILED"); auditErr != nil {
@@ -1162,6 +1164,124 @@ func (a *App) updateSubscriptionBinding(w http.ResponseWriter, r *http.Request) 
 	}
 	writeData(w, r, http.StatusOK, map[string]any{"subscription": item, "version": published})
 }
+func (a *App) editSubscription(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	current, err := a.rules.GetSubscription(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "订阅源不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "SUBSCRIPTION_UPDATE_FAILED", err.Error())
+		return
+	}
+
+	input := rules.SubscriptionUpdateInput{}
+	var codes []string
+	var fileBody []byte
+	contentType := r.Header.Get("Content-Type")
+	if strings.HasPrefix(contentType, "multipart/form-data") {
+		if err := r.ParseMultipartForm(24 << 20); err != nil {
+			writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "无法解析上传内容")
+			return
+		}
+		input.Name = r.FormValue("name")
+		input.SourceURL = r.FormValue("source_url")
+		input.DATCode = r.FormValue("dat_code")
+		input.UpstreamGroupID = r.FormValue("upstream_group_id")
+		input.RefreshIntervalSeconds, _ = strconv.Atoi(r.FormValue("refresh_interval_seconds"))
+		if priority, err := strconv.Atoi(r.FormValue("priority")); err == nil {
+			input.Priority = &priority
+		}
+		if expected, err := strconv.ParseUint(r.FormValue("expected_upstream_registry_version"), 10, 64); err == nil {
+			input.ExpectedUpstreamRegistryVersion = expected
+		}
+		if enabled, err := strconv.ParseBool(r.FormValue("enabled")); err == nil {
+			input.Enabled = &enabled
+		}
+		for _, code := range strings.Split(r.FormValue("codes"), ",") {
+			if code = strings.TrimSpace(code); code != "" {
+				codes = append(codes, code)
+			}
+		}
+		file, _, fileErr := r.FormFile("file")
+		if fileErr == nil {
+			defer file.Close()
+			fileBody, err = io.ReadAll(io.LimitReader(file, 20<<20))
+			if err != nil {
+				writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "读取上传文件失败")
+				return
+			}
+		} else if !errors.Is(fileErr, http.ErrMissingFile) {
+			writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "读取上传文件失败")
+			return
+		}
+	} else {
+		var body struct {
+			Name                            string   `json:"name"`
+			SourceURL                       string   `json:"source_url"`
+			Codes                           []string `json:"codes"`
+			RefreshIntervalSeconds          int      `json:"refresh_interval_seconds"`
+			Enabled                         *bool    `json:"enabled,omitempty"`
+			UpstreamGroupID                 string   `json:"upstream_group_id"`
+			Priority                        *int     `json:"priority"`
+			ExpectedUpstreamRegistryVersion uint64   `json:"expected_upstream_registry_version"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		input = rules.SubscriptionUpdateInput{
+			Name: body.Name, SourceURL: body.SourceURL, RefreshIntervalSeconds: body.RefreshIntervalSeconds,
+			Enabled: body.Enabled, UpstreamGroupID: body.UpstreamGroupID, Priority: body.Priority,
+			ExpectedUpstreamRegistryVersion: body.ExpectedUpstreamRegistryVersion,
+		}
+		codes = body.Codes
+	}
+
+	var patterns []string
+	if current.ManagedDataset == "geosite" {
+		if len(codes) == 0 {
+			writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "请至少选择一个 GeoSet 分类")
+			return
+		}
+		patterns, err = a.geodata.GeoSiteDomains(r.Context(), codes)
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, "GEODATA_UNAVAILABLE", err.Error())
+			return
+		}
+		input.DATCode = strings.Join(codes, ",")
+	}
+
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	item, published, err := a.rules.UpdateSubscription(r.Context(), id, input, fileBody, patterns, admin.ID, requestID(r), remoteIP(r))
+	if errors.Is(err, mosdnsclient.ErrUnknown) {
+		writeData(w, r, http.StatusAccepted, map[string]any{"subscription": item, "version": published})
+		return
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "订阅源不存在")
+		return
+	}
+	if errors.Is(err, mosdnsclient.ErrConflict) {
+		writeError(w, r, http.StatusConflict, "VERSION_CONFLICT", "上游注册表已变更，请刷新后重试")
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":      map[string]any{"code": "SUBSCRIPTION_UPDATE_FAILED", "message": err.Error()},
+			"request_id": r.Context().Value(requestIDKey),
+		})
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "update", "rule_subscription", strconv.FormatInt(id, 10), requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit subscription edit", "error", auditErr)
+	}
+	writeData(w, r, http.StatusOK, map[string]any{"subscription": item, "version": published})
+}
+
 func (a *App) deleteSubscription(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r, "id")
 	if !ok {

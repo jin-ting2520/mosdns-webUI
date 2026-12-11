@@ -234,3 +234,24 @@ func TestTruncateRunes(t *testing.T) {
 		t.Fatalf("truncate length = %d", len([]rune(got)))
 	}
 }
+
+func TestUpdateSubscriptionMetadata(t *testing.T) {
+	service, _ := testService(t)
+	created, _, err := service.CreateUploadSubscription(context.Background(), SubscriptionInput{
+		Category: "access", Action: "block", Name: "old-name", Format: "text",
+		RefreshIntervalSeconds: 86400, Enabled: true,
+	}, "old.txt", []byte("a.example\nb.example\n"), 1, "create", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	updated, _, err := service.UpdateSubscription(context.Background(), created.ID, SubscriptionUpdateInput{
+		Name: "new-name", RefreshIntervalSeconds: 3600, Enabled: &enabled,
+	}, nil, nil, 1, "update", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Name != "new-name" || updated.RefreshIntervalSeconds != 3600 || updated.RuleCount != 2 {
+		t.Fatalf("updated = %+v", updated)
+	}
+}

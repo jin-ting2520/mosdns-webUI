@@ -17,6 +17,7 @@ const ruleView = ref<'manual' | 'subscription'>('manual')
 const loading = ref(false)
 const showEditor = ref(false)
 const showSourceEditor = ref(false)
+const editingSubscription = ref<RuleSubscription | null>(null)
 const showBindingEditor = ref(false)
 const editing = ref<Rule | null>(null)
 const bindingTarget = ref<RuleSubscription | null>(null)
@@ -79,6 +80,9 @@ function routePriorityConflict(priority: number, excludeRuleID = 0, excludeSubID
   return used.get(priority) ?? ''
 }
 const bindingDraft = reactive({ upstream_group_id: '', priority: 100 })
+const editMode = computed(() => editingSubscription.value !== null)
+const editManaged = computed(() => editingSubscription.value?.managed_dataset === 'geosite')
+const editUpload = computed(() => editingSubscription.value?.kind === 'upload' && !editManaged.value)
 const tabs = [
   { key: 'allow', label: '白名单', category: 'access', action: 'allow', description: '作为黑名单的放行例外，适合处理订阅误拦截；未命中黑名单时不会改变正常解析结果。' },
   { key: 'block', label: '黑名单', category: 'access', action: 'block', description: '拦截匹配域名并返回 NXDOMAIN。规则在缓存前生效，新增拦截无需等待已有缓存过期。' },
@@ -137,7 +141,8 @@ function rulePayload(pattern: string, priority = draft.priority): RuleInput {
   }
 }
 function addresses(value: string) { return value.split(/\s+/).map((item) => item.trim()).filter(Boolean) }
-async function openSources() { Object.assign(sourceDraft, { name: '', url: '', urls: [], dat_codes: [], refresh_minutes: 1440, upstream_group_id: preferredGroupID(), priority: selected.value.category === 'route' ? nextRoutePriority() : 100, format: 'text' }); uploadFiles.value = []; showSourceEditor.value = true; if (selected.value.category === 'route') await ensureGeoCodes() }
+async function openSources() { editingSubscription.value = null; Object.assign(sourceDraft, { name: '', url: '', urls: [], dat_codes: [], refresh_minutes: 1440, upstream_group_id: preferredGroupID(), priority: selected.value.category === 'route' ? nextRoutePriority() : 100, format: 'text' }); uploadFiles.value = []; showSourceEditor.value = true; if (selected.value.category === 'route') await ensureGeoCodes() }
+async function openEditSubscription(source: RuleSubscription) { editingSubscription.value = source; Object.assign(sourceDraft, { name: source.name, url: source.kind === 'url' ? source.source_url : '', urls: source.kind === 'url' ? [source.source_url] : [], dat_codes: source.dat_code ? source.dat_code.split(/[,\s;]+/).filter(Boolean) : [], refresh_minutes: Math.max(15, Math.round(source.refresh_interval_seconds / 60)), upstream_group_id: source.binding?.upstream_group_id ?? preferredGroupID(), priority: source.binding?.priority ?? nextRoutePriority(0, source.id), format: (source.format as SubscriptionFormat) || 'text' }); uploadFiles.value = []; showSourceEditor.value = true; if (source.category === 'route') await ensureGeoCodes() }
 function openBinding(source: RuleSubscription) { bindingTarget.value = source; Object.assign(bindingDraft, { upstream_group_id: source.binding?.upstream_group_id ?? preferredGroupID(), priority: source.binding?.priority ?? nextRoutePriority(0, source.id) }); showBindingEditor.value = true }
 function chooseFiles() { uploadInput.value?.click() }
 function selectFiles(event: Event) { uploadFiles.value = Array.from((event.target as HTMLInputElement).files ?? []) }
@@ -245,7 +250,49 @@ async function save() {
 }
 async function remove(rule: Rule) { if (!await confirmAction(`删除规则 ${rule.pattern} 后将立即发布新版本。`, { title: '删除规则', positiveText: '删除并发布', danger: true })) return; loading.value = true; try { const published = await api.deleteRule(rule.id); notify.success(`已发布版本 ${published.version}`); await load() } catch (e) { notify.error(e instanceof Error ? e.message : '删除失败') } finally { loading.value = false } }
 async function switchRule(rule: Rule, enabled: boolean) { try { const { id, ...input } = rule; const published = await api.updateRule(id, { ...input, enabled, ...(rule.category === 'route' ? { expected_upstream_registry_version: registryVersion.value } : {}) }); notify.success(`已发布版本 ${published.version}`); await load() } catch (e) { if ((e as ApiError).status === 409) await load(); notify.error(e instanceof Error ? e.message : '更新失败') } }
+async function saveEditedSubscription(source: RuleSubscription) {
+  const name = sourceDraft.name.trim()
+  if (!name) { notify.error('请输入订阅名称（最多 128 个字符）'); return }
+  if ([...name].length > 128) { notify.error('订阅名称不能超过 128 个字符'); return }
+  if (selected.value.category === 'route' && !sourceDraft.upstream_group_id) { notify.error('请选择上游组'); return }
+  if (selected.value.category === 'route') {
+    const conflict = routePriorityConflict(sourceDraft.priority, 0, source.id)
+    if (conflict) { notify.error(`执行顺序 ${sourceDraft.priority} 已被${conflict}使用，请使用唯一值`); return }
+  }
+  const routeBinding = selected.value.category === 'route' ? { upstream_group_id: sourceDraft.upstream_group_id, priority: sourceDraft.priority, expected_upstream_registry_version: registryVersion.value } : {}
+  loading.value = true
+  try {
+    let result: { subscription: RuleSubscription; version: { version: number } }
+    if (source.managed_dataset === 'geosite') {
+      if (!sourceDraft.dat_codes.length) { notify.error('请至少选择一个 GeoSet 分类'); return }
+      result = await api.editRuleSubscription(source.id, { name, codes: sourceDraft.dat_codes, refresh_interval_seconds: sourceDraft.refresh_minutes * 60, ...routeBinding })
+    } else if (source.kind === 'upload') {
+      const file = uploadFiles.value[0]
+      if (file && !file.name.toLowerCase().endsWith('.txt')) { notify.error('文本订阅必须选择 .txt 文件'); return }
+      if (file) {
+        result = await api.editRuleSubscriptionUpload(source.id, { name, refresh_interval_seconds: sourceDraft.refresh_minutes * 60, ...routeBinding }, file)
+      } else {
+        result = await api.editRuleSubscription(source.id, { name, refresh_interval_seconds: sourceDraft.refresh_minutes * 60, ...routeBinding })
+      }
+    } else {
+      const url = sourceDraft.url.trim()
+      if (!url) { notify.error('请输入订阅地址'); return }
+      result = await api.editRuleSubscription(source.id, { name, source_url: url, refresh_interval_seconds: sourceDraft.refresh_minutes * 60, ...routeBinding })
+    }
+    notify.success(`已修改订阅源，版本 ${result.version.version}`)
+    showSourceEditor.value = false
+    editingSubscription.value = null
+    await load()
+  } catch (error) {
+    if ((error as ApiError).status === 409) await load()
+    notify.error(error instanceof Error ? error.message : '修改订阅源失败')
+  } finally {
+    loading.value = false
+  }
+}
+
 async function createSource() {
+  if (editingSubscription.value) { await saveEditedSubscription(editingSubscription.value); return }
   const format = sourceDraft.format
   if (selected.value.category === 'route' && format === 'dat') {
     const name = sourceDraft.name.trim()
@@ -331,10 +378,9 @@ onMounted(load)
     </section>
     <section v-else class="subscription-sources">
       <header class="rule-section-heading"><div><p class="eyebrow">{{ selected.label }}</p><h2>订阅源</h2></div><NButton size="small" type="primary" @click="openSources">添加订阅源</NButton></header>
-      <div class="table-wrap"><table><thead><tr><th>ID / 名称</th><th>来源</th><th>规则数</th><th v-if="selected.category === 'route'">上游组</th><th v-if="selected.category === 'route'">执行顺序</th><th>最后成功</th><th>状态</th><th>启用</th><th></th></tr></thead><tbody><tr v-for="source in visibleSubscriptions" :key="source.id"><td><span class="mono">#{{ source.id }}</span> {{ source.name }}</td><td class="mono source-url" :title="source.source_url">{{ source.managed_dataset === 'geosite' ? `GeoSet 数据库 (${source.dat_code})` : source.kind === 'url' ? source.source_url : `本地 ${source.format === 'dat' ? 'DAT' : 'TXT'}` }}<span v-if="source.format === 'dat'" class="source-format">DAT{{ source.dat_code ? `(${source.dat_code})` : '' }}</span></td><td>{{ source.rule_count.toLocaleString() }}</td><td v-if="selected.category === 'route'">{{ groupName(source.binding?.upstream_group_id ?? '') }}</td><td v-if="selected.category === 'route'">{{ source.binding?.priority ?? '-' }}</td><td>{{ formatTime(source.last_success_at_ms) }}</td><td><span :class="{ 'source-error': source.last_error }">{{ source.last_error || '正常' }}</span></td><td><NSwitch :value="source.enabled" @update:value="switchSource(source.id, $event)" /></td><td class="actions"><NButton v-if="selected.category === 'route'" size="small" @click="openBinding(source)">绑定</NButton><NButton v-if="source.kind === 'url'" size="small" @click="refreshSource(source.id)">刷新</NButton><NButton size="small" type="error" secondary @click="removeSource(source)">删除</NButton></td></tr><tr v-if="!visibleSubscriptions.length"><td :colspan="selected.category === 'route' ? 9 : 7" class="empty-cell">暂无订阅源</td></tr></tbody></table></div>
+      <div class="table-wrap"><table><thead><tr><th>ID / 名称</th><th>来源</th><th>规则数</th><th v-if="selected.category === 'route'">上游组</th><th v-if="selected.category === 'route'">执行顺序</th><th>最后成功</th><th>状态</th><th>启用</th><th></th></tr></thead><tbody><tr v-for="source in visibleSubscriptions" :key="source.id"><td><span class="mono">#{{ source.id }}</span> {{ source.name }}</td><td class="mono source-url" :title="source.source_url">{{ source.managed_dataset === 'geosite' ? `GeoSet 数据库 (${source.dat_code})` : source.kind === 'url' ? source.source_url : `本地 ${source.format === 'dat' ? 'DAT' : 'TXT'}` }}<span v-if="source.format === 'dat'" class="source-format">DAT{{ source.dat_code ? `(${source.dat_code})` : '' }}</span></td><td>{{ source.rule_count.toLocaleString() }}</td><td v-if="selected.category === 'route'">{{ groupName(source.binding?.upstream_group_id ?? '') }}</td><td v-if="selected.category === 'route'">{{ source.binding?.priority ?? '-' }}</td><td>{{ formatTime(source.last_success_at_ms) }}</td><td><span :class="{ 'source-error': source.last_error }">{{ source.last_error || '正常' }}</span></td><td><NSwitch :value="source.enabled" @update:value="switchSource(source.id, $event)" /></td><td class="actions"><NButton size="small" @click="openEditSubscription(source)">修改</NButton><NButton v-if="source.kind === 'url'" size="small" @click="refreshSource(source.id)">刷新</NButton><NButton size="small" type="error" secondary @click="removeSource(source)">删除</NButton></td></tr><tr v-if="!visibleSubscriptions.length"><td :colspan="selected.category === 'route' ? 9 : 7" class="empty-cell">暂无订阅源</td></tr></tbody></table></div>
     </section>
     <NModal v-model:show="showEditor" preset="card" :title="editing ? '编辑规则' : '新增规则'" class="rule-modal"><div class="form-grid rule-form"><label class="rule-domain-field">域名<NInput v-model:value="draft.pattern" :type="editing ? 'text' : 'textarea'" :autosize="editing ? false : { minRows: 5, maxRows: 12 }" placeholder="example.com&#10;example.net" /></label><label v-if="selected.category === 'route'">上游组<NSelect v-model:value="draft.upstream_group_id" :options="enabledGroupOptions" /></label><label v-if="selected.category === 'answer'" class="answer-address-field">IPv4 地址<NInput v-model:value="draft.ipv4_text" type="textarea" :autosize="{ minRows: 3, maxRows: 8 }" placeholder="192.0.2.10&#10;192.0.2.11" /></label><label v-if="selected.category === 'answer'" class="answer-address-field">IPv6 地址<NInput v-model:value="draft.ipv6_text" type="textarea" :autosize="{ minRows: 3, maxRows: 8 }" placeholder="2001:db8::10" /></label><label v-if="selected.category === 'answer'">TTL（秒）<NInputNumber v-model:value="draft.ttl" :min="1" :max="86400" /></label><label>匹配类型<NSelect v-model:value="draft.match_type" :options="[{ label: '域名后缀', value: 'domain' }, { label: '精确域名', value: 'full' }, { label: '正则表达式', value: 'regexp' }]" /></label><label>执行顺序（越小越先执行，必须唯一）<NInputNumber v-model:value="draft.priority" :min="0" :max="1000" /><p class="field-hint">路由规则与订阅源共用同一执行顺序，不能重复。</p></label><label>备注<NInput v-model:value="draft.comment" maxlength="500" /></label></div><small v-if="!editing && draftPatterns.length > 1" class="bulk-rule-count">将创建 {{ draftPatterns.length }} 条规则</small><div class="modal-actions"><NButton @click="showEditor = false">取消</NButton><NButton type="primary" :loading="loading" @click="save">保存并发布</NButton></div></NModal>
-    <NModal v-model:show="showSourceEditor" preset="card" :title="`添加${selected.label}订阅源`" class="rule-modal"><div class="form-grid"><label>订阅格式<NSelect v-model:value="sourceDraft.format" :options="subscriptionFormatOptions" /></label><template v-if="sourceDraft.format === 'dat'"><label class="rule-domain-field">订阅名称（最多 128 个字符）<NInput v-model:value="sourceDraft.name" :maxlength="128" show-count placeholder="例如：国外网站分流" /></label><label class="rule-domain-field">GeoSet 分类（来自已更新数据库，可多选）<NSelect v-model:value="sourceDraft.dat_codes" multiple filterable :options="geoCodesOptions" placeholder="选择分类；列表来自本地 geosite.dat" /></label><NAlert v-if="!geoCodes.length" type="warning" class="form-alert" :show-icon="true">GeoSet 数据库尚未更新或没有可用分类。<NButton text type="primary" @click="goGeoData">去更新数据库</NButton></NAlert></template><label v-else-if="isAdBlacklist" class="rule-domain-field">广告过滤源（可多选，也可输入自定义地址）<NSelect v-model:value="sourceDraft.urls" multiple filterable tag :options="adSourcePresets" placeholder="选择或输入多个过滤源 URL" /></label><label v-else class="rule-domain-field">订阅地址<NInput v-model:value="sourceDraft.url" placeholder="https://example.com/rules.txt" /></label><label>刷新间隔（分钟）<NInputNumber v-model:value="sourceDraft.refresh_minutes" :min="15" :max="43200" :step="15" /></label><label v-if="selected.category === 'route'">上游组<NSelect v-model:value="sourceDraft.upstream_group_id" :options="enabledGroupOptions" /></label><label v-if="selected.category === 'route'">执行顺序（越小越先执行，必须唯一）<NInputNumber v-model:value="sourceDraft.priority" :min="0" :max="1000" /></label></div><input v-if="sourceDraft.format !== 'dat'" ref="uploadInput" type="file" accept=".txt,text/plain" hidden @change="selectFiles" /><div v-if="sourceDraft.format !== 'dat'" class="source-upload"><NButton @click="chooseFiles">选择 TXT</NButton><span class="muted">{{ uploadFiles.length ? uploadFiles[0]?.name : '未选择文件' }}</span></div><div class="modal-actions"><NButton @click="showSourceEditor = false">取消</NButton><NButton type="primary" :loading="loading" @click="createSource">添加并发布</NButton></div></NModal>
-    <NModal v-model:show="showBindingEditor" preset="card" title="修改订阅绑定" class="rule-modal"><div class="form-grid"><label>上游组<NSelect v-model:value="bindingDraft.upstream_group_id" :options="enabledGroupOptions" /></label><label>执行顺序（越小越先执行，必须唯一）<NInputNumber v-model:value="bindingDraft.priority" :min="0" :max="1000" /></label></div><div class="modal-actions"><NButton @click="showBindingEditor = false">取消</NButton><NButton type="primary" :loading="loading" @click="updateBinding">保存并发布</NButton></div></NModal>
+    <NModal v-model:show="showSourceEditor" preset="card" :title="`${editMode ? '修改' : '添加'}${selected.label}订阅源`" class="rule-modal"><div class="form-grid"><label>订阅格式<NSelect v-if="!editMode" v-model:value="sourceDraft.format" :options="subscriptionFormatOptions" /><NInput v-else :value="editManaged ? 'V2Ray geosite.dat（本地数据库）' : editUpload ? '本地文本文件' : '文本域名列表'" disabled /></label><label v-if="editMode || sourceDraft.format === 'dat'">订阅名称（最多 128 个字符）<NInput v-model:value="sourceDraft.name" :maxlength="128" show-count placeholder="例如：国外网站分流" /></label><template v-if="editManaged || (!editMode && sourceDraft.format === 'dat')"><label class="rule-domain-field">GeoSet 分类（来自已更新数据库，可多选）<NSelect v-model:value="sourceDraft.dat_codes" multiple filterable :options="geoCodesOptions" placeholder="选择分类；列表来自本地 geosite.dat" /></label><NAlert v-if="!geoCodes.length" type="warning" class="form-alert" :show-icon="true">GeoSet 数据库尚未更新或没有可用分类。<NButton text type="primary" @click="goGeoData">去更新数据库</NButton></NAlert></template><template v-else-if="editUpload"><label class="rule-domain-field">本地文件内容<NInput :value="uploadFiles.length ? uploadFiles[0]?.name : '未选择新文件则保留原内容'" disabled /><div class="source-upload"><NButton @click="chooseFiles">选择新 TXT（可选）</NButton></div></label></template><label v-else-if="editMode" class="rule-domain-field">订阅地址<NInput v-model:value="sourceDraft.url" placeholder="https://example.com/rules.txt" /></label><label v-else-if="isAdBlacklist" class="rule-domain-field">广告过滤源（可多选，也可输入自定义地址）<NSelect v-model:value="sourceDraft.urls" multiple filterable tag :options="adSourcePresets" placeholder="选择或输入多个过滤源 URL" /></label><label v-else class="rule-domain-field">订阅地址<NInput v-model:value="sourceDraft.url" placeholder="https://example.com/rules.txt" /></label><label>刷新间隔（分钟）<NInputNumber v-model:value="sourceDraft.refresh_minutes" :min="15" :max="43200" :step="15" /></label><label v-if="selected.category === 'route'">上游组<NSelect v-model:value="sourceDraft.upstream_group_id" :options="enabledGroupOptions" /></label><label v-if="selected.category === 'route'">执行顺序（越小越先执行，必须唯一）<NInputNumber v-model:value="sourceDraft.priority" :min="0" :max="1000" /></label></div><input v-if="!editManaged && !isAdBlacklist && (!editMode || editUpload)" ref="uploadInput" type="file" accept=".txt,text/plain" hidden @change="selectFiles" /><div v-if="!editManaged && !isAdBlacklist && !editMode" class="source-upload"><NButton @click="chooseFiles">选择 TXT</NButton><span class="muted">{{ uploadFiles.length ? uploadFiles[0]?.name : '未选择文件' }}</span></div><div class="modal-actions"><NButton @click="showSourceEditor = false">取消</NButton><NButton type="primary" :loading="loading" @click="createSource">{{ editMode ? '保存修改' : '添加并发布' }}</NButton></div></NModal>
   </section>
 </template>

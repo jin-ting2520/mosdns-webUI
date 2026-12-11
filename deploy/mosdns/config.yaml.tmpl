@@ -78,23 +78,58 @@ plugins:
         cache:
           enabled: true
           lazy_ttl: 0
-          negative: { enabled: true, ttl: 30 }
+          # 否定应答（NXDOMAIN/无记录）缓存上限，减少重复回源。
+          negative: { enabled: true, ttl: 60 }
         protection:
-          global_max_in_flight: 1024
-          default_group_max_in_flight: 256
-          default_group_query_timeout_ms: 5000
+          global_max_in_flight: 2048
+          default_group_max_in_flight: 512
+          default_group_query_timeout_ms: 3000
           overload_action: servfail
         groups:
+          # 默认组：国内可达性最好的 DoH 上游；Cloudflare/Google 等国外上游放在
+          # oversea_dns，按需通过路由规则或切换默认组使用。
           - id: default_dns
-            name: 默认上游
+            name: 默认上游（国内优先）
             enabled: true
             mode: race
             concurrent: ${DEFAULT_UPSTREAM_CONCURRENT}
             socks5: "${DEFAULT_UPSTREAM_SOCKS5}"
+            bootstrap: "${DEFAULT_BOOTSTRAP_DNS}"
+            bootstrap_version: 46
             ecs: { mode: off, mask4: 24, mask6: 48 }
             cache: { enabled: true, size: ${CACHE_SIZE} }
             upstreams:
-              - { tag: ${DEFAULT_UPSTREAM_TAG}, addr: "${DEFAULT_UPSTREAM_ADDR}", priority: 100, weight: 1, timeout_ms: 1000 }
+              - { tag: ${DEFAULT_UPSTREAM_TAG}, addr: "${DEFAULT_UPSTREAM_ADDR}", priority: 100, weight: 1, timeout_ms: 1500 }
+
+          # 国内备用组：阿里 DoH + DNSPod DoH，用于手工/订阅路由分流。
+          - id: domestic_dns
+            name: 国内备用上游
+            enabled: true
+            mode: race
+            concurrent: 2
+            bootstrap: "${DEFAULT_BOOTSTRAP_DNS}"
+            bootstrap_version: 46
+            ecs: { mode: off, mask4: 24, mask6: 48 }
+            cache: { enabled: true, size: ${CACHE_SIZE} }
+            upstreams:
+              - { tag: ali_doh, addr: "https://dns.alidns.com/dns-query", priority: 100, weight: 2, timeout_ms: 1500 }
+              - { tag: dnspod_doh, addr: "https://doh.pub/dns-query", priority: 100, weight: 2, timeout_ms: 1500 }
+              - { tag: ali_udp, addr: "udp://223.5.5.5:53", priority: 200, weight: 1, timeout_ms: 1000 }
+
+          # 国外上游组：Cloudflare + Google DoH 竞速，供国外域名路由使用。
+          - id: oversea_dns
+            name: 国外上游
+            enabled: true
+            mode: race
+            concurrent: 2
+            bootstrap: "${DEFAULT_BOOTSTRAP_DNS}"
+            bootstrap_version: 46
+            ecs: { mode: off, mask4: 24, mask6: 48 }
+            cache: { enabled: true, size: ${CACHE_SIZE} }
+            upstreams:
+              - { tag: cloudflare_doh, addr: "https://cloudflare-dns.com/dns-query", priority: 100, weight: 2, timeout_ms: 2000 }
+              - { tag: google_doh, addr: "https://dns.google/dns-query", priority: 100, weight: 1, timeout_ms: 2000 }
+              - { tag: cloudflare_udp, addr: "udp://1.1.1.1:53", priority: 300, weight: 1, timeout_ms: 1200 }
 
   - tag: forward_routes
     type: sequence

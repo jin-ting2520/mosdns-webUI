@@ -118,7 +118,7 @@ chmod 0444 deploy/secrets/mosdns_control_token
 mosdns 配置由 `deploy/mosdns/config.yaml.tmpl` 统一生成。
 1. 执行 `make configs` 会生成 Compose、本地和集成测试配置；
 2. `make binary-package` 会生成包内二进制配置。
-3. 全新安装只预置并启用 `default_dns` 上游组；首次启动后可通过 WebUI 管理该组、创建其他组或切换默认组，保存会原子热加载并清空对应缓存，无需重启 mosdns。
+3. 全新安装预置并启用优化后的上游组：`default_dns`（默认，国内 DoH 优先）、`domestic_dns`（阿里/DNSPod DoH + UDP 备用）、`oversea_dns`（Cloudflare/Google DoH 竞速）；首次启动后可通过 WebUI 管理上游组、切换默认组，保存会原子热加载并清空对应缓存，无需重启 mosdns。
 
 
 ### 2. 构建并启动
@@ -182,7 +182,7 @@ sudo systemctl start mosdns.service mosdns-controller.service
 
 安装脚本创建最小权限服务用户、运行数据目录和共享 token，并将 [mosdns.service](deploy/binary/mosdns.service) 与 [mosdns-controller.service](deploy/binary/mosdns-controller.service) 安装到 `/etc/systemd/system/`。
 
-初始 `default_dns` 上游组使用 Cloudflare DoH（`https://cloudflare-dns.com/dns-query`）；DNS `53/tcp`、`53/udp` 与 WebUI `8080/tcp` 对外监听，mosdns API `9091` 和 controller ingest `8081` 仅监听 `127.0.0.1`。详细目录结构与升级说明见 [deploy/binary/README.md](deploy/binary/README.md)。
+初始 `default_dns` 上游组使用阿里 DoH（`https://dns.alidns.com/dns-query`），并预置 `domestic_dns`、`oversea_dns` 两个分流用上游组；DNS `53/tcp`、`53/udp` 与 WebUI `8080/tcp` 对外监听，mosdns API `9091` 和 controller ingest `8081` 仅监听 `127.0.0.1`。详细目录结构与升级说明见 [deploy/binary/README.md](deploy/binary/README.md)。
 
 首次启动后，访问 `http://<部署主机IP>:8080` 初始化管理员，并使用 `curl -fsS http://127.0.0.1:8080/health/ready`、`dig @127.0.0.1 example.com A` 与 `dig @127.0.0.1 example.com A +tcp` 验证服务。
 

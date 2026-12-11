@@ -79,3 +79,5 @@ body {
 .schema-error { color: var(--error-color); }
 .schema-field-label { font-size: 12px; color: var(--text-color-2); display: block; margin-bottom: 6px; }
 .config-history { margin-top: 20px; }
+
+.source-format { margin-left: 8px; padding: 1px 6px; border-radius: 4px; background: var(--action-color); color: var(--base-color); font-size: 11px; font-family: var(--font-family-mono); }

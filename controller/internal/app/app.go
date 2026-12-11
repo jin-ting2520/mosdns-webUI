@@ -833,7 +833,7 @@ func (a *App) uploadSubscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	admin := r.Context().Value(adminKey).(auth.Admin)
-	input := rules.SubscriptionInput{Category: r.FormValue("category"), Action: r.FormValue("action"), Name: r.FormValue("name"), RefreshIntervalSeconds: interval, Enabled: r.FormValue("enabled") != "false", UpstreamGroupID: r.FormValue("upstream_group_id")}
+	input := rules.SubscriptionInput{Category: r.FormValue("category"), Action: r.FormValue("action"), Name: r.FormValue("name"), Format: r.FormValue("format"), DATCode: r.FormValue("dat_code"), RefreshIntervalSeconds: interval, Enabled: r.FormValue("enabled") != "false", UpstreamGroupID: r.FormValue("upstream_group_id")}
 	if value := r.FormValue("priority"); value != "" {
 		priority, parseErr := strconv.Atoi(value)
 		if parseErr != nil {

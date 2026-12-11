@@ -1,0 +1,130 @@
+package rules
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+// ---- minimal protobuf writer used to build geosite.dat fixtures ----
+
+func appendVarint(out []byte, value uint64) []byte {
+	for value >= 0x80 {
+		out = append(out, byte(value)|0x80)
+		value >>= 7
+	}
+	return append(out, byte(value))
+}
+
+func pbKey(field, wire int) []byte { return appendVarint(nil, uint64(field<<3|wire)) }
+func pbVarintField(field int, value uint64) []byte {
+	out := pbKey(field, 0)
+	return appendVarint(out, value)
+}
+func pbBytesField(field int, payload []byte) []byte {
+	out := pbKey(field, 2)
+	out = appendVarint(out, uint64(len(payload)))
+	return append(out, payload...)
+}
+
+func geositeDomainFixture(domainType uint64, value string) []byte {
+	out := pbVarintField(1, domainType)
+	return append(out, pbBytesField(2, []byte(value))...)
+}
+
+func geositeEntryFixture(code string, domains ...[]byte) []byte {
+	out := pbBytesField(1, []byte(code))
+	for _, domain := range domains {
+		out = append(out, pbBytesField(2, domain)...)
+	}
+	return out
+}
+
+func geositeListFixture(entries ...[]byte) []byte {
+	var out []byte
+	for _, entry := range entries {
+		out = append(out, pbBytesField(1, entry)...)
+	}
+	return out
+}
+
+func TestParseGeoSiteDATSelectsCodesAndMapsDomainTypes(t *testing.T) {
+	data := geositeListFixture(
+		geositeEntryFixture("cn",
+			geositeDomainFixture(2, "example.cn"),
+			geositeDomainFixture(3, "www.example.cn"),
+			geositeDomainFixture(1, `\.regex\.cn$`),
+			geositeDomainFixture(0, "keyword"),
+			geositeDomainFixture(2, ".leading.dot.cn"),
+		),
+		geositeEntryFixture("geolocation-!cn",
+			geositeDomainFixture(2, "example.org"),
+		),
+	)
+	patterns, err := parseGeoSiteDAT(data, []string{"cn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"example.cn", "www.example.cn"}
+	if len(patterns) != len(want) {
+		t.Fatalf("patterns = %v, want %v", patterns, want)
+	}
+	for i := range want {
+		if patterns[i] != want[i] {
+			t.Fatalf("patterns = %v, want %v", patterns, want)
+		}
+	}
+
+	patterns, err = parseGeoSiteDAT(data, []string{"cn", "geolocation-!cn"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(patterns) != 3 || patterns[2] != "example.org" {
+		t.Fatalf("multi-code patterns = %v", patterns)
+	}
+
+	if _, err := parseGeoSiteDAT(data, []string{"missing"}); err == nil || !strings.Contains(err.Error(), "does not contain") {
+		t.Fatalf("missing code error = %v", err)
+	}
+	if _, err := parseGeoSiteDAT([]byte("this is not protobuf"), []string{"cn"}); err == nil {
+		t.Fatal("garbage dat was accepted")
+	}
+}
+
+func TestCreateUploadDATSubscription(t *testing.T) {
+	service, _ := testService(t)
+	data := geositeListFixture(geositeEntryFixture("cn",
+		geositeDomainFixture(2, "blocked-one.cn"),
+		geositeDomainFixture(3, "blocked-two.cn"),
+	))
+	input := SubscriptionInput{
+		Category: "access", Action: "block", Format: "dat", DATCode: "cn",
+		RefreshIntervalSeconds: 86400, Enabled: true,
+	}
+	subscription, _, err := service.CreateUploadSubscription(context.Background(), input, "geosite-cn.dat", data, 1, "dat-create", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subscription.Format != "dat" || subscription.DATCode != "cn" || subscription.RuleCount != 2 {
+		t.Fatalf("subscription = %+v", subscription)
+	}
+	sets, err := service.subscriptionSets(context.Background())
+	if err != nil || len(sets) != 1 || len(sets[0].Domains) != 2 {
+		t.Fatalf("sets=%+v err=%v", sets, err)
+	}
+
+	// DAT uploads must be .dat, text uploads must be .txt.
+	if _, _, err := service.CreateUploadSubscription(context.Background(), input, "list.txt", data, 1, "bad", ""); err == nil {
+		t.Fatal("DAT content with .txt filename was accepted")
+	}
+	input.Format = "text"
+	if _, _, err := service.CreateUploadSubscription(context.Background(), input, "list.dat", []byte("a.example\n"), 1, "bad2", ""); err == nil {
+		t.Fatal("text content with .dat filename was accepted")
+	}
+	if _, _, err := service.CreateUploadSubscription(context.Background(), SubscriptionInput{
+		Category: "access", Action: "block", Format: "dat", DATCode: "",
+		RefreshIntervalSeconds: 86400, Enabled: true,
+	}, "x.dat", data, 1, "bad3", ""); err == nil {
+		t.Fatal("DAT subscription without dat_code was accepted")
+	}
+}

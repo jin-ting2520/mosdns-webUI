@@ -31,6 +31,8 @@ type Subscription struct {
 	Category               string               `json:"category"`
 	Action                 string               `json:"action"`
 	Kind                   string               `json:"kind"`
+	Format                 string               `json:"format"`
+	DATCode                string               `json:"dat_code,omitempty"`
 	Name                   string               `json:"name"`
 	SourceURL              string               `json:"source_url"`
 	RefreshIntervalSeconds int                  `json:"refresh_interval_seconds"`
@@ -56,6 +58,8 @@ type SubscriptionInput struct {
 	Category                        string  `json:"category"`
 	Action                          string  `json:"action"`
 	Name                            string  `json:"name"`
+	Format                          string  `json:"format,omitempty"`
+	DATCode                         string  `json:"dat_code,omitempty"`
 	SourceURL                       string  `json:"source_url"`
 	RefreshIntervalSeconds          int     `json:"refresh_interval_seconds"`
 	Enabled                         bool    `json:"enabled"`
@@ -71,7 +75,7 @@ type BindingInput struct {
 }
 
 func (s *Service) Subscriptions(ctx context.Context, category, action string) ([]Subscription, error) {
-	query := `SELECT s.id,s.category,s.action,s.kind,s.name,s.source_url,s.refresh_interval_seconds,s.enabled,s.rule_count,s.last_checked_at_ms,s.last_success_at_ms,s.last_error,s.created_at_ms,s.updated_at_ms,b.id,COALESCE(b.upstream_group_id,''),COALESCE(b.priority,0),COALESCE(b.created_at_ms,0),COALESCE(b.updated_at_ms,0) FROM rule_subscriptions s LEFT JOIN subscription_bindings b ON b.subscription_id=s.id`
+	query := `SELECT s.id,s.category,s.action,s.kind,s.format,s.dat_code,s.name,s.source_url,s.refresh_interval_seconds,s.enabled,s.rule_count,s.last_checked_at_ms,s.last_success_at_ms,s.last_error,s.created_at_ms,s.updated_at_ms,b.id,COALESCE(b.upstream_group_id,''),COALESCE(b.priority,0),COALESCE(b.created_at_ms,0),COALESCE(b.updated_at_ms,0) FROM rule_subscriptions s LEFT JOIN subscription_bindings b ON b.subscription_id=s.id`
 	args := []any{}
 	if category != "" || action != "" {
 		if !validAction(category, action) {
@@ -93,7 +97,7 @@ func (s *Service) Subscriptions(ctx context.Context, category, action string) ([
 		var group string
 		var priority int
 		var bindingCreatedAtMS, bindingUpdatedAtMS int64
-		if err := rows.Scan(&item.ID, &item.Category, &item.Action, &item.Kind, &item.Name, &item.SourceURL, &item.RefreshIntervalSeconds, &item.Enabled, &item.RuleCount, &item.LastCheckedAtMS, &item.LastSuccessAtMS, &item.LastError, &item.CreatedAtMS, &item.UpdatedAtMS, &bindingID, &group, &priority, &bindingCreatedAtMS, &bindingUpdatedAtMS); err != nil {
+		if err := rows.Scan(&item.ID, &item.Category, &item.Action, &item.Kind, &item.Format, &item.DATCode, &item.Name, &item.SourceURL, &item.RefreshIntervalSeconds, &item.Enabled, &item.RuleCount, &item.LastCheckedAtMS, &item.LastSuccessAtMS, &item.LastError, &item.CreatedAtMS, &item.UpdatedAtMS, &bindingID, &group, &priority, &bindingCreatedAtMS, &bindingUpdatedAtMS); err != nil {
 			return nil, err
 		}
 		if bindingID.Valid {
@@ -123,9 +127,22 @@ func (s *Service) CreateUploadSubscription(ctx context.Context, input Subscripti
 	if input.RefreshIntervalSeconds == 0 {
 		input.RefreshIntervalSeconds = int((24 * time.Hour).Seconds())
 	}
-	if !strings.HasSuffix(strings.ToLower(strings.TrimSpace(filename)), ".txt") {
-		return Subscription{}, Version{}, errors.New("subscription upload must be a .txt file")
+	format := normalizedFormat(input.Format)
+	lowerName := strings.ToLower(strings.TrimSpace(filename))
+	switch format {
+	case "dat":
+		if !strings.HasSuffix(lowerName, ".dat") {
+			return Subscription{}, Version{}, errors.New("DAT subscription upload must be a .dat file")
+		}
+		if strings.TrimSpace(input.DATCode) == "" {
+			return Subscription{}, Version{}, errors.New("dat_code is required for DAT subscriptions")
+		}
+	default:
+		if !strings.HasSuffix(lowerName, ".txt") {
+			return Subscription{}, Version{}, errors.New("subscription upload must be a .txt file")
+		}
 	}
+	input.Format = format
 	if input.Name == "" {
 		input.Name = filename
 	}
@@ -136,7 +153,7 @@ func (s *Service) CreateUploadSubscription(ctx context.Context, input Subscripti
 }
 
 func (s *Service) createSubscription(ctx context.Context, input SubscriptionInput, kind string, body []byte, adminID int64, requestID, ip string) (Subscription, Version, error) {
-	patterns, err := parseSubscription(body)
+	patterns, err := parseSubscriptionBody(body, input.Format, input.DATCode)
 	if err != nil {
 		return Subscription{}, Version{}, err
 	}
@@ -157,7 +174,7 @@ func (s *Service) createSubscription(ctx context.Context, input SubscriptionInpu
 		return Subscription{}, Version{}, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT INTO rule_subscriptions(category,action,kind,name,source_url,refresh_interval_seconds,enabled,content_checksum,rule_count,last_checked_at_ms,last_success_at_ms,last_error,created_at_ms,updated_at_ms,domains_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, input.Category, input.Action, kind, strings.TrimSpace(input.Name), input.SourceURL, input.RefreshIntervalSeconds, input.Enabled, checksum(body), len(patterns), now, now, "", now, now, domains)
+	result, err := tx.ExecContext(ctx, `INSERT INTO rule_subscriptions(category,action,kind,format,dat_code,name,source_url,refresh_interval_seconds,enabled,content_checksum,rule_count,last_checked_at_ms,last_success_at_ms,last_error,created_at_ms,updated_at_ms,domains_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, input.Category, input.Action, kind, normalizedFormat(input.Format), strings.TrimSpace(input.DATCode), strings.TrimSpace(input.Name), input.SourceURL, input.RefreshIntervalSeconds, input.Enabled, checksum(body), len(patterns), now, now, "", now, now, domains)
 	if err != nil {
 		return Subscription{}, Version{}, err
 	}
@@ -206,7 +223,7 @@ func (s *Service) RefreshSubscription(ctx context.Context, id int64, adminID int
 	if err != nil {
 		return Subscription{}, nil, s.subscriptionFailure(ctx, item, err)
 	}
-	patterns, err := parseSubscription(body)
+	patterns, err := parseSubscriptionBody(body, item.Format, item.DATCode)
 	if err != nil {
 		return Subscription{}, nil, s.subscriptionFailure(ctx, item, err)
 	}
@@ -325,7 +342,7 @@ func (s *Service) DeleteSubscription(ctx context.Context, id int64, adminID int6
 		return Version{}, err
 	}
 	restore := func() error {
-		_, restoreErr := s.store.DB().ExecContext(ctx, `INSERT INTO rule_subscriptions(id,category,action,kind,name,source_url,refresh_interval_seconds,enabled,content_checksum,rule_count,last_checked_at_ms,last_success_at_ms,last_error,created_at_ms,updated_at_ms,domains_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, item.ID, item.Category, item.Action, item.Kind, item.Name, item.SourceURL, item.RefreshIntervalSeconds, item.Enabled, contentChecksum, item.RuleCount, item.LastCheckedAtMS, item.LastSuccessAtMS, item.LastError, item.CreatedAtMS, item.UpdatedAtMS, domains)
+		_, restoreErr := s.store.DB().ExecContext(ctx, `INSERT INTO rule_subscriptions(id,category,action,kind,format,dat_code,name,source_url,refresh_interval_seconds,enabled,content_checksum,rule_count,last_checked_at_ms,last_success_at_ms,last_error,created_at_ms,updated_at_ms,domains_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, item.ID, item.Category, item.Action, item.Kind, item.Format, item.DATCode, item.Name, item.SourceURL, item.RefreshIntervalSeconds, item.Enabled, contentChecksum, item.RuleCount, item.LastCheckedAtMS, item.LastSuccessAtMS, item.LastError, item.CreatedAtMS, item.UpdatedAtMS, domains)
 		if restoreErr == nil && item.Binding != nil {
 			_, restoreErr = s.store.DB().ExecContext(ctx, `INSERT INTO subscription_bindings(id,subscription_id,upstream_group_id,priority,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?)`, item.Binding.ID, item.ID, item.Binding.UpstreamGroupID, item.Binding.Priority, item.Binding.createdAtMS, item.Binding.updatedAtMS)
 		}
@@ -423,7 +440,7 @@ func (s *Service) subscription(ctx context.Context, id int64) (Subscription, err
 	var group string
 	var priority int
 	var bindingCreatedAtMS, bindingUpdatedAtMS int64
-	err := s.store.DB().QueryRowContext(ctx, `SELECT s.id,s.category,s.action,s.kind,s.name,s.source_url,s.refresh_interval_seconds,s.enabled,s.rule_count,s.last_checked_at_ms,s.last_success_at_ms,s.last_error,s.created_at_ms,s.updated_at_ms,b.id,COALESCE(b.upstream_group_id,''),COALESCE(b.priority,0),COALESCE(b.created_at_ms,0),COALESCE(b.updated_at_ms,0) FROM rule_subscriptions s LEFT JOIN subscription_bindings b ON b.subscription_id=s.id WHERE s.id=?`, id).Scan(&item.ID, &item.Category, &item.Action, &item.Kind, &item.Name, &item.SourceURL, &item.RefreshIntervalSeconds, &item.Enabled, &item.RuleCount, &item.LastCheckedAtMS, &item.LastSuccessAtMS, &item.LastError, &item.CreatedAtMS, &item.UpdatedAtMS, &bindingID, &group, &priority, &bindingCreatedAtMS, &bindingUpdatedAtMS)
+	err := s.store.DB().QueryRowContext(ctx, `SELECT s.id,s.category,s.action,s.kind,s.format,s.dat_code,s.name,s.source_url,s.refresh_interval_seconds,s.enabled,s.rule_count,s.last_checked_at_ms,s.last_success_at_ms,s.last_error,s.created_at_ms,s.updated_at_ms,b.id,COALESCE(b.upstream_group_id,''),COALESCE(b.priority,0),COALESCE(b.created_at_ms,0),COALESCE(b.updated_at_ms,0) FROM rule_subscriptions s LEFT JOIN subscription_bindings b ON b.subscription_id=s.id WHERE s.id=?`, id).Scan(&item.ID, &item.Category, &item.Action, &item.Kind, &item.Format, &item.DATCode, &item.Name, &item.SourceURL, &item.RefreshIntervalSeconds, &item.Enabled, &item.RuleCount, &item.LastCheckedAtMS, &item.LastSuccessAtMS, &item.LastError, &item.CreatedAtMS, &item.UpdatedAtMS, &bindingID, &group, &priority, &bindingCreatedAtMS, &bindingUpdatedAtMS)
 	if err == nil && bindingID.Valid {
 		item.Binding = &SubscriptionBinding{ID: bindingID.Int64, UpstreamGroupID: group, Priority: priority, createdAtMS: bindingCreatedAtMS, updatedAtMS: bindingUpdatedAtMS}
 	}
@@ -558,13 +575,61 @@ func validateSubscriptionInput(input SubscriptionInput, kind string) error {
 	if kind == "url" && strings.TrimSpace(input.SourceURL) == "" {
 		return errors.New("subscription source_url is required")
 	}
+	format := normalizedFormat(input.Format)
+	if format != "text" && format != "dat" {
+		return errors.New("subscription format must be text or dat")
+	}
+	if format == "dat" && len(splitDATCodes(input.DATCode)) == 0 {
+		return errors.New("dat_code is required for DAT subscriptions (e.g. cn, geolocation-!cn)")
+	}
 	if time.Duration(input.RefreshIntervalSeconds)*time.Second < minRefreshInterval || time.Duration(input.RefreshIntervalSeconds)*time.Second > maxRefreshInterval {
 		return errors.New("refresh_interval_seconds must be between 900 and 2592000")
 	}
 	return nil
 }
 
-func parseSubscription(body []byte) ([]string, error) {
+// normalizedFormat returns the effective subscription format.
+func normalizedFormat(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "dat":
+		return "dat"
+	default:
+		return "text"
+	}
+}
+
+// splitDATCodes accepts comma/space separated geosite category codes.
+func splitDATCodes(spec string) []string {
+	fields := strings.FieldsFunc(spec, func(r rune) bool { return r == ',' || r == ' ' || r == ';' || r == '\t' || r == '\n' })
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]struct{}, len(fields))
+	for _, field := range fields {
+		code := strings.TrimSpace(field)
+		if code == "" {
+			continue
+		}
+		if _, dup := seen[code]; dup {
+			continue
+		}
+		seen[code] = struct{}{}
+		out = append(out, code)
+	}
+	return out
+}
+
+// parseSubscriptionBody parses a text domain list or a v2ray geosite .dat file.
+func parseSubscriptionBody(body []byte, format, datCode string) ([]string, error) {
+	if normalizedFormat(format) == "dat" {
+		codes := splitDATCodes(datCode)
+		if len(codes) == 0 {
+			return nil, errors.New("dat_code is required for DAT subscriptions")
+		}
+		return parseGeoSiteDAT(body, codes)
+	}
+	return parseTextSubscription(body)
+}
+
+func parseTextSubscription(body []byte) ([]string, error) {
 	if len(body) == 0 || len(body) > maxSubscriptionSize {
 		return nil, errors.New("subscription file must contain 1..20971520 bytes")
 	}

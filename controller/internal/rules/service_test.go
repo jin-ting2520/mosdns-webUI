@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,7 +39,10 @@ func (f *fakeMosdns) Status(context.Context) (mosdnsclient.Status, error) {
 	return mosdnsclient.Status{SnapshotVersion: f.current.Version, Checksum: f.current.Checksum, State: "ready"}, nil
 }
 func (f *fakeMosdns) Validate(_ context.Context, s mosdnsclient.Snapshot) (mosdnsclient.ValidateResult, error) {
-	return mosdnsclient.ValidateResult{Valid: true, Checksum: s.Checksum, RuleCount: len(s.Rules)}, nil
+	// Mimic the real plugin's canonical checksum: the controller clears the
+	// request checksum and adopts whatever the plugin returns.
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d/%d/%d", s.Version, s.ExpectedCurrentVersion, len(s.Rules))))
+	return mosdnsclient.ValidateResult{Valid: true, Checksum: "sha256:" + hex.EncodeToString(sum[:]), RuleCount: len(s.Rules)}, nil
 }
 func (f *fakeMosdns) Apply(_ context.Context, s mosdnsclient.Snapshot) (mosdnsclient.ApplyResult, error) {
 	f.mu.Lock()

@@ -225,3 +225,12 @@ func TestFallbackSubscriptionName(t *testing.T) {
 		t.Fatalf("long name length = %d", len([]rune(got)))
 	}
 }
+
+func TestTruncateRunes(t *testing.T) {
+	if got := truncateRunes("  abc  ", 10); got != "abc" {
+		t.Fatalf("trim = %q", got)
+	}
+	if got := truncateRunes(strings.Repeat("汉", 130), 128); len([]rune(got)) != 128 {
+		t.Fatalf("truncate length = %d", len([]rune(got)))
+	}
+}

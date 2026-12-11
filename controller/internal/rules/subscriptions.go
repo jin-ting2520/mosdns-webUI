@@ -235,11 +235,16 @@ func fallbackSubscriptionName(input SubscriptionInput) string {
 	if name == "" {
 		name = "subscription-" + normalizedFormat(input.Format)
 	}
-	runes := []rune(name)
-	if len(runes) > 128 {
-		name = string(runes[:128])
+	return truncateRunes(name, 128)
+}
+
+func truncateRunes(value string, limit int) string {
+	value = strings.TrimSpace(value)
+	runes := []rune(value)
+	if len(runes) > limit {
+		return string(runes[:limit])
 	}
-	return name
+	return value
 }
 
 func (s *Service) CreateManagedSubscription(ctx context.Context, input SubscriptionInput, dataset string, patterns []string, adminID int64, requestID, ip string) (Subscription, Version, error) {
@@ -259,8 +264,13 @@ func (s *Service) CreateManagedSubscription(ctx context.Context, input Subscript
 	input.ManagedDataset = dataset
 	input.SourceURL = ""
 	if strings.TrimSpace(input.Name) == "" {
-		input.Name = "geosite:" + strings.TrimSpace(input.DATCode)
+		if code := strings.TrimSpace(input.DATCode); code != "" {
+			input.Name = "geosite:" + code
+		} else {
+			input.Name = "geosite"
+		}
 	}
+	input.Name = truncateRunes(input.Name, 128)
 	if err := validateSubscriptionInput(input, "upload"); err != nil {
 		return Subscription{}, Version{}, err
 	}

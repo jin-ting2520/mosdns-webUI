@@ -426,6 +426,14 @@ type ConfigApplyResult struct {
 	Reload     ConfigReload     `json:"reload"`
 }
 
+// ConfigWriteResult mirrors config_manager POST /write (no hot reload; the
+// caller must restart mosdns for listener changes).
+type ConfigWriteResult struct {
+	ConfigFile      string `json:"config_file"`
+	ConfigSHA256    string `json:"config_sha256"`
+	RestartRequired bool   `json:"restart_required"`
+}
+
 // ConfigError is returned by config_manager endpoints with their HTTP status
 // and stable error code (e.g. SERVER_CONFIG_CHANGED).
 type ConfigError struct {
@@ -467,6 +475,10 @@ func (c *HTTPClient) ConfigApply(ctx context.Context, content []byte) (ConfigApp
 func (c *HTTPClient) ConfigReload(ctx context.Context) (ConfigReload, error) {
 	var value ConfigReload
 	return value, c.configJSON(ctx, http.MethodPost, "/plugins/config_manager/reload", nil, &value)
+}
+func (c *HTTPClient) ConfigWrite(ctx context.Context, content []byte) (ConfigWriteResult, error) {
+	var value ConfigWriteResult
+	return value, c.configJSON(ctx, http.MethodPost, "/plugins/config_manager/write", content, &value)
 }
 
 func (c *HTTPClient) configJSON(ctx context.Context, method, path string, body []byte, output any) error {

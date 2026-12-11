@@ -93,6 +93,12 @@ type Settings struct {
 	DefaultGroupQueryTimeoutMS int    `json:"default_group_query_timeout_ms"`
 	OverloadAction             string `json:"overload_action"`
 	UpstreamRegistryVersion    uint64 `json:"upstream_registry_version"`
+	// DNSListenPort is the UDP/TCP port mosdns should listen on. Changing it
+	// requires writing the mosdns config and restarting the mosdns process.
+	DNSListenPort int `json:"dns_listen_port"`
+	// DNSRedirectEnabled installs a host nftables redirect from 53 to
+	// DNSListenPort when mosdns cannot bind 53 directly.
+	DNSRedirectEnabled bool `json:"dns_redirect_enabled"`
 }
 type UpstreamGroupWrite struct {
 	ExpectedCurrentVersion uint64                     `json:"expected_current_version"`
@@ -280,8 +286,8 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 }
 
 func (s *Service) databaseSettings(ctx context.Context) (Settings, bool, error) {
-	settings := Settings{CacheEnabled: true, NegativeCacheEnabled: true, NegativeCacheTTL: 60, QueryRetentionDays: 7, DatabaseMaxSizeGiB: 2, AddressFamilyMode: "dual_stack"}
-	rows, err := s.db.QueryContext(ctx, `SELECT key,value_json FROM system_state WHERE key IN ('cache_enabled','cache_ttl','negative_cache_enabled','negative_cache_ttl','query_retention_days','database_max_size_gib','address_family_mode','default_upstream_group_id')`)
+	settings := Settings{CacheEnabled: true, NegativeCacheEnabled: true, NegativeCacheTTL: 60, QueryRetentionDays: 7, DatabaseMaxSizeGiB: 2, AddressFamilyMode: "dual_stack", DNSListenPort: 53}
+	rows, err := s.db.QueryContext(ctx, `SELECT key,value_json FROM system_state WHERE key IN ('cache_enabled','cache_ttl','negative_cache_enabled','negative_cache_ttl','query_retention_days','database_max_size_gib','address_family_mode','default_upstream_group_id','dns_listen_port','dns_redirect_enabled')`)
 	if err != nil {
 		return Settings{}, false, err
 	}
@@ -333,6 +339,18 @@ func (s *Service) databaseSettings(ctx context.Context) (Settings, bool, error) 
 			settings.AddressFamilyMode = value
 		case "default_upstream_group_id":
 			settings.DefaultUpstreamGroupID, hasDefault = value, true
+		case "dns_listen_port":
+			parsed, err := strconv.Atoi(value)
+			if err != nil {
+				return Settings{}, false, err
+			}
+			settings.DNSListenPort = parsed
+		case "dns_redirect_enabled":
+			parsed, err := strconv.ParseBool(value)
+			if err != nil {
+				return Settings{}, false, err
+			}
+			settings.DNSRedirectEnabled = parsed
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -346,6 +364,12 @@ func (s *Service) databaseSettings(ctx context.Context) (Settings, bool, error) 
 	}
 	if settings.NegativeCacheTTL < 1 || settings.NegativeCacheTTL > 86400 {
 		return Settings{}, false, errors.New("negative cache TTL must be within 1..86400")
+	}
+	if settings.DNSListenPort == 0 {
+		settings.DNSListenPort = 53
+	}
+	if settings.DNSListenPort < 1 || settings.DNSListenPort > 65535 {
+		return Settings{}, false, errors.New("DNS listen port must be within 1..65535")
 	}
 	if settings.DatabaseMaxSizeGiB < 1 || settings.DatabaseMaxSizeGiB > 128 {
 		return Settings{}, false, errors.New("database max size must be within 1..128 GiB")
@@ -417,6 +441,12 @@ func (s *Service) UpdateSettings(ctx context.Context, settings Settings, adminID
 	}
 	if settings.DatabaseMaxSizeGiB < 1 || settings.DatabaseMaxSizeGiB > 128 {
 		return errors.New("database max size must be within 1..128 GiB")
+	}
+	if settings.DNSListenPort == 0 {
+		settings.DNSListenPort = 53
+	}
+	if settings.DNSListenPort < 1 || settings.DNSListenPort > 65535 {
+		return errors.New("DNS listen port must be within 1..65535")
 	}
 	if !validAddressFamilyMode(settings.AddressFamilyMode) {
 		return errors.New("invalid address family mode")
@@ -499,7 +529,7 @@ func (s *Service) persistSettings(ctx context.Context, settings Settings, adminI
 	}
 	defer tx.Rollback()
 	now := time.Now().UnixMilli()
-	for _, item := range []struct{ key, value string }{{"cache_enabled", strconv.FormatBool(settings.CacheEnabled)}, {"cache_ttl", strconv.Itoa(settings.CacheTTL)}, {"negative_cache_enabled", strconv.FormatBool(settings.NegativeCacheEnabled)}, {"negative_cache_ttl", strconv.Itoa(settings.NegativeCacheTTL)}, {"query_retention_days", strconv.Itoa(settings.QueryRetentionDays)}, {"database_max_size_gib", strconv.Itoa(settings.DatabaseMaxSizeGiB)}, {"address_family_mode", settings.AddressFamilyMode}, {"default_upstream_group_id", settings.DefaultUpstreamGroupID}} {
+	for _, item := range []struct{ key, value string }{{"cache_enabled", strconv.FormatBool(settings.CacheEnabled)}, {"cache_ttl", strconv.Itoa(settings.CacheTTL)}, {"negative_cache_enabled", strconv.FormatBool(settings.NegativeCacheEnabled)}, {"negative_cache_ttl", strconv.Itoa(settings.NegativeCacheTTL)}, {"query_retention_days", strconv.Itoa(settings.QueryRetentionDays)}, {"database_max_size_gib", strconv.Itoa(settings.DatabaseMaxSizeGiB)}, {"address_family_mode", settings.AddressFamilyMode}, {"default_upstream_group_id", settings.DefaultUpstreamGroupID}, {"dns_listen_port", strconv.Itoa(settings.DNSListenPort)}, {"dns_redirect_enabled", strconv.FormatBool(settings.DNSRedirectEnabled)}} {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO system_state(key,value_json,updated_at_ms) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at_ms=excluded.updated_at_ms`, item.key, item.value, now); err != nil {
 			return err
 		}

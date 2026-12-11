@@ -57,6 +57,10 @@ services:
     command: ["serve", "-config", "/etc/mosdns-controller/config.yaml"]
     restart: unless-stopped
     init: true
+    # Only needed when the optional 53-port nftables redirect is enabled in
+    # settings; Docker deployments normally map 53 directly instead.
+    cap_add:
+      - NET_ADMIN
     cap_drop:
       - ALL
     security_opt:

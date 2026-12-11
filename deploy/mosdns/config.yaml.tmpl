@@ -131,10 +131,17 @@ plugins:
               - { tag: google_doh, addr: "https://dns.google/dns-query", priority: 100, weight: 1, timeout_ms: 2000 }
               - { tag: cloudflare_udp, addr: "udp://1.1.1.1:53", priority: 300, weight: 1, timeout_ms: 1200 }
 
+  # 优选 IP 响应改写（black_hole）。默认空序列；控制器的「网络加速」页会把
+  # 测速结果写入 args（ip_set 匹配 + black_hole 改写），热重载生效。
+  - tag: ip_pref_blackhole
+    type: sequence
+    args: []
+
   - tag: forward_routes
     type: sequence
     args:
       - exec: $dynamic_upstreams
+      - exec: $ip_pref_blackhole
       - exec: accept
 
   # DNS 主入口：动态 block 必须先于任何 cache。

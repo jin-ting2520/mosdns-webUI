@@ -76,6 +76,7 @@ func (p *Plugin) router() *chi.Mux {
 	r.Get("/current", p.handleCurrent)
 	r.Post("/validate", p.handleValidate)
 	r.Post("/apply", p.handleApply)
+	r.Post("/write", p.handleWrite)
 	r.Post("/reload", p.handleReload)
 	return r
 }
@@ -257,6 +258,40 @@ func (p *Plugin) handleApply(w http.ResponseWriter, r *http.Request) {
 	p.lastReload = result
 	p.lastError = ""
 	writeJSON(w, http.StatusOK, map[string]any{"validation": validation, "reload": result})
+}
+
+// handleWrite writes a config file without reloading. It is used for
+// server/listener changes that need a full mosdns restart; validation cannot
+// accept those changes because they are intentionally rejected by hot reload.
+func (p *Plugin) handleWrite(w http.ResponseWriter, r *http.Request) {
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxConfigBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "read config body: "+err.Error())
+		return
+	}
+	if len(data) == 0 || len(data) > maxConfigBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED", "config body must be 1..8388608 bytes")
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	previous, previousErr := os.ReadFile(p.args.ConfigFile)
+	mode := os.FileMode(0o640)
+	if info, statErr := os.Stat(p.args.ConfigFile); statErr == nil {
+		mode = info.Mode().Perm()
+	}
+	if err := writeFileAtomic(p.args.ConfigFile, data, mode); err != nil {
+		writeError(w, http.StatusInternalServerError, "CONFIG_WRITE_FAILED", err.Error())
+		return
+	}
+	if previousErr == nil {
+		_ = writeFileAtomic(p.args.ConfigFile+".bak", previous, mode)
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"config_file":      p.args.ConfigFile,
+		"config_sha256":    sha256Hex(data),
+		"restart_required": true,
+	})
 }
 
 // writeFileAtomic writes data to a temp file in the same directory, fsyncs it

@@ -48,6 +48,12 @@ func (f *fakeClient) ConfigApply(_ context.Context, content []byte) (mosdnsclien
 		Reload:     mosdnsclient.ConfigReload{Applied: true, Generation: f.status.Generation, ConfigSHA256: sha},
 	}, nil
 }
+func (f *fakeClient) ConfigWrite(_ context.Context, content []byte) (mosdnsclient.ConfigWriteResult, error) {
+	sum := sha256.Sum256(content)
+	sha := hex.EncodeToString(sum[:])
+	f.current = mosdnsclient.ConfigFile{ConfigFile: "/etc/mosdns/config.yaml", ConfigSHA256: sha, Content: string(content)}
+	return mosdnsclient.ConfigWriteResult{ConfigFile: "/etc/mosdns/config.yaml", ConfigSHA256: sha, RestartRequired: true}, nil
+}
 
 func testService(t *testing.T) (*Service, *fakeClient) {
 	t.Helper()

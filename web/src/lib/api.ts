@@ -18,7 +18,7 @@ export interface UpstreamGroupRuntime extends RuntimeConcurrency { id: string; n
 export interface UpstreamRuntimeStatus { registry_version: number; global: RuntimeConcurrency; groups: UpstreamGroupRuntime[] }
 export interface UpstreamGroup { id: string; name: string; enabled: boolean; mode: 'race' | 'weighted' | 'failover'; concurrent: number; max_in_flight?: number | null; query_timeout_ms?: number | null; socks5?: string; bootstrap?: string; bootstrap_version: 46 | 4 | 6; upstreams: Upstream[]; ecs: { mode: 'off' | 'client_subnet' | 'fixed_subnet'; mask4: number; mask6: number; preset4?: string; preset6?: string }; cache: { enabled: boolean; size: number } }
 export interface UpstreamRegistry { schema_version: 2; version: number; expected_current_version: number; default_group_id: string; groups: UpstreamGroup[]; cache: { enabled: boolean; lazy_ttl: number; negative: { enabled: boolean; ttl: number } }; protection: UpstreamProtection }
-export interface Settings extends UpstreamProtection { cache_enabled: boolean; cache_ttl: number; negative_cache_enabled: boolean; negative_cache_ttl: number; query_retention_days: number; database_max_size_gib: number; address_family_mode: 'dual_stack' | 'prefer_ipv4' | 'prefer_ipv6' | 'ipv4_only' | 'ipv6_only'; default_upstream_group_id: string; upstream_registry_version: number }
+export interface Settings extends UpstreamProtection { cache_enabled: boolean; cache_ttl: number; negative_cache_enabled: boolean; negative_cache_ttl: number; query_retention_days: number; database_max_size_gib: number; address_family_mode: 'dual_stack' | 'prefer_ipv4' | 'prefer_ipv6' | 'ipv4_only' | 'ipv6_only'; default_upstream_group_id: string; upstream_registry_version: number; dns_listen_port: number; dns_redirect_enabled: boolean }
 export interface UpstreamGroupWrite { expected_current_version: number; group: UpstreamGroup }
 export interface VersionPrecondition { expected_current_version: number }
 export interface SubscriptionBinding { id: number; upstream_group_id: string; priority: number }
@@ -81,7 +81,8 @@ export interface IPPrefKindConfig {
 export interface IPPrefConfig { cloudflare: IPPrefKindConfig; github: IPPrefKindConfig }
 export interface IPPrefResult { rank: number; domain?: string; ip: string; family: number; latency_ms: number; loss: number; download_mbps?: number; tls_ok: boolean; error?: string }
 export interface IPPrefRun { id: number; kind: 'cloudflare' | 'github'; status: 'running' | 'succeeded' | 'failed'; started_at_ms: number; finished_at_ms?: number; total: number; probed: number; succeeded: number; error?: string; config: IPPrefKindConfig; results?: IPPrefResult[] }
-export interface IPPrefApplyOutcome { kind: string; source: string; version: Version; applied: number; skipped?: string[]; rule_count: number }
+export interface IPPrefApplyOutcome { kind: string; applied: boolean; config_version: number; config_sha256: string; reload_ms: number; plugin_count: number; rule_count: number; message?: string }
+export interface IPPrefAppliedState { run_id: number; applied_at_ms: number }
 
 export const api = {
   login: (username: string, password: string) => request<{ csrf_token: string }>('/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
@@ -139,6 +140,8 @@ export const api = {
   ipPrefRuns: (limit = 20) => request<{ items: IPPrefRun[] }>(`/ip-pref/runs?limit=${limit}`),
   ipPrefRun: (id: number) => request<IPPrefRun>(`/ip-pref/runs/${id}`),
   applyIPPrefRun: (id: number) => request<IPPrefApplyOutcome>(`/ip-pref/runs/${id}/apply`, { method: 'POST', body: '{}' }),
+  ipPrefApplied: () => request<Record<string, IPPrefAppliedState>>('/ip-pref/applied'),
+  clearIPPrefApplied: (kind: 'cloudflare' | 'github') => request<IPPrefApplyOutcome>(`/ip-pref/applied/${kind}/clear`, { method: 'POST', body: '{}' }),
   async downloadIPPrefExport(id: number, format: 'csv' | 'hosts' | 'json'): Promise<Blob> {
     const response = await fetch(`/api/v1/ip-pref/runs/${id}/export?format=${format}`, { credentials: 'include' })
     if (!response.ok) {

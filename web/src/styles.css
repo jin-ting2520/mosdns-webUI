@@ -93,3 +93,15 @@ body {
 .ip-run-summary { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; color: var(--text-color-2); margin-bottom: 8px; }
 .ip-error-cell { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-color-2); }
 .ip-history-card { margin-top: 16px; }
+
+/* geosite category picker */
+.dat-code-field { grid-column: 1 / -1; }
+.geosite-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.geosite-presets .n-button { font-size: 12px; }
+.geosite-presets .muted { margin-left: 4px; font-size: 11px; }
+
+/* simplified global mosdns config page */
+.config-global-card { margin-bottom: 14px; }
+.config-global-description { margin-bottom: 12px; }
+.config-global-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px 22px; align-items: start; }
+.config-global-grid .schema-field:has(textarea) { grid-column: 1 / -1; }

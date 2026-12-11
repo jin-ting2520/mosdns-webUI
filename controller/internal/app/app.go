@@ -26,6 +26,7 @@ import (
 	"github.com/managed-dns/controller/internal/ippref"
 	"github.com/managed-dns/controller/internal/mosdnsclient"
 	"github.com/managed-dns/controller/internal/mosdnsconfig"
+	"github.com/managed-dns/controller/internal/netredirect"
 	"github.com/managed-dns/controller/internal/operations"
 	"github.com/managed-dns/controller/internal/queryingest"
 	"github.com/managed-dns/controller/internal/rules"
@@ -46,6 +47,7 @@ type App struct {
 	ops     *operations.Service
 	mosdnsConfig *mosdnsconfig.Service
 	ipPref  *ippref.Service
+	redirect *netredirect.Manager
 
 	maintenanceDone chan struct{}
 	maintenanceOnce sync.Once
@@ -69,7 +71,11 @@ func New(logger *slog.Logger, cfg config.Config, store *storage.Store, client mo
 	if configClient, ok := client.(mosdnsconfig.Client); ok {
 		configService = mosdnsconfig.New(store.DB(), configClient)
 	}
-	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), mosdnsConfig: configService, ipPref: ippref.New(store.DB(), rulesService, logger), maintenanceDone: make(chan struct{})}
+	var ipPrefConfig ippref.ConfigManager
+	if configService != nil {
+		ipPrefConfig = configService
+	}
+	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), mosdnsConfig: configService, ipPref: ippref.New(store.DB(), rulesService, ipPrefConfig, logger), redirect: netredirect.New(logger), maintenanceDone: make(chan struct{})}
 }
 
 func (a *App) PublicHandler() http.Handler {
@@ -145,6 +151,8 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Get("/ip-pref/runs/{id}", a.ipPrefRun)
 			protected.Get("/ip-pref/runs/{id}/export", a.exportIPPrefRun)
 			protected.Post("/ip-pref/runs/{id}/apply", a.requireCSRF(a.applyIPPrefRun))
+			protected.Get("/ip-pref/applied", a.ipPrefApplied)
+			protected.Post("/ip-pref/applied/{kind}/clear", a.requireCSRF(a.clearIPPrefApplied))
 		})
 	})
 	r.Handle("/*", web.Handler())
@@ -188,6 +196,18 @@ func (a *App) StartMaintenance() {
 	go func() {
 		<-a.maintenanceDone
 		cancelScheduler()
+	}()
+	// Reconcile the host redirect rule with the persisted setting after restarts.
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		settings, err := a.ops.Settings(ctx)
+		if err != nil {
+			return
+		}
+		if err := a.redirect.Apply(ctx, settings.DNSRedirectEnabled, settings.DNSListenPort); err != nil {
+			a.logger.Error("reconcile dns redirect failed", "error", err)
+		}
 	}()
 }
 
@@ -769,6 +789,14 @@ func (a *App) flushUpstreamGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	writeData(w, r, http.StatusOK, map[string]bool{"flushed": true})
 }
+func (a *App) localStateValue(key string) string {
+	var value string
+	if err := a.store.DB().QueryRow(`SELECT value_json FROM system_state WHERE key=?`, key).Scan(&value); err != nil {
+		return ""
+	}
+	return value
+}
+
 func (a *App) settings(w http.ResponseWriter, r *http.Request) {
 	settings, err := a.ops.Settings(r.Context())
 	if err != nil {
@@ -783,6 +811,16 @@ func (a *App) updateSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	admin := r.Context().Value(adminKey).(auth.Admin)
+	previousListenPort := 53
+	if raw := a.localStateValue("dns_listen_port"); raw != "" {
+		if parsed, parseErr := strconv.Atoi(raw); parseErr == nil && parsed > 0 {
+			previousListenPort = parsed
+		}
+	}
+	if settings.DNSRedirectEnabled && !a.redirect.Available() {
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "主机未安装 nftables（nft 命令），无法启用 53 端口重定向")
+		return
+	}
 	if err := a.ops.UpdateSettings(r.Context(), settings, admin.ID, requestID(r), remoteIP(r)); err != nil {
 		if errors.Is(err, mosdnsclient.ErrConflict) {
 			writeError(w, r, http.StatusConflict, "VERSION_CONFLICT", "upstream registry changed; refresh and retry")
@@ -794,6 +832,20 @@ func (a *App) updateSettings(w http.ResponseWriter, r *http.Request) {
 	applied, err := a.ops.Settings(r.Context())
 	if err != nil {
 		writeError(w, r, http.StatusBadGateway, "SETTINGS_APPLY_FAILED", "settings were applied but could not be read back")
+		return
+	}
+	// Listener changes cannot be hot reloaded: write the managed mosdns config
+	// and ask the operator to restart mosdns.
+	if applied.DNSListenPort != previousListenPort && a.mosdnsConfig != nil {
+		if _, err := a.mosdnsConfig.SetDNSListenPort(r.Context(), applied.DNSListenPort); err != nil {
+			a.logger.Error("write mosdns listen port failed", "error", err)
+			writeError(w, r, http.StatusBadGateway, "SETTINGS_APPLY_FAILED", "设置已保存，但写入 mosdns 监听端口失败："+err.Error())
+			return
+		}
+	}
+	if err := a.redirect.Apply(r.Context(), applied.DNSRedirectEnabled, applied.DNSListenPort); err != nil {
+		a.logger.Error("apply dns redirect failed", "error", err)
+		writeError(w, r, http.StatusBadGateway, "SETTINGS_APPLY_FAILED", "设置已保存，但应用 53 端口重定向失败："+err.Error())
 		return
 	}
 	writeData(w, r, 200, applied)
@@ -1163,6 +1215,33 @@ func (a *App) writeConfigError(w http.ResponseWriter, r *http.Request, err error
 	})
 }
 
+func (a *App) ipPrefApplied(w http.ResponseWriter, r *http.Request) {
+	applied, err := a.ipPref.Applied(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "load applied ip preference state failed")
+		return
+	}
+	writeData(w, r, http.StatusOK, applied)
+}
+
+func (a *App) clearIPPrefApplied(w http.ResponseWriter, r *http.Request) {
+	kind := chi.URLParam(r, "kind")
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	outcome, err := a.ipPref.Clear(r.Context(), kind, admin.ID)
+	if err != nil {
+		if errors.Is(err, ippref.ErrInvalidKind) {
+			writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "无效的优选 IP 类型")
+			return
+		}
+		writeError(w, r, http.StatusBadRequest, "APPLY_FAILED", err.Error())
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "clear", "ip_preference", kind, requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit ip preference clear", "error", auditErr)
+	}
+	writeData(w, r, http.StatusOK, outcome)
+}
+
 func (a *App) ipPrefConfig(w http.ResponseWriter, r *http.Request) {
 	cfg, err := a.ipPref.Config(r.Context())
 	if err != nil {
@@ -1270,10 +1349,14 @@ func (a *App) applyIPPrefRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, r, http.StatusNotFound, "NOT_FOUND", "测速任务不存在")
 			return
 		}
+		a.logger.Error("apply ip preference failed", "run_id", id, "error", err)
 		if auditErr := a.ops.Audit(r.Context(), admin.ID, "apply", "ip_preference_run", strconv.FormatInt(id, 10), requestID(r), remoteIP(r), "failed", "APPLY_FAILED"); auditErr != nil {
 			a.logger.Error("audit ip preference apply", "error", auditErr)
 		}
-		writeError(w, r, http.StatusBadRequest, "APPLY_FAILED", err.Error())
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":      map[string]any{"code": "APPLY_FAILED", "message": err.Error()},
+			"request_id": r.Context().Value(requestIDKey),
+		})
 		return
 	}
 	if auditErr := a.ops.Audit(r.Context(), admin.ID, "apply", "ip_preference_run", strconv.FormatInt(id, 10), requestID(r), remoteIP(r), "success", ""); auditErr != nil {

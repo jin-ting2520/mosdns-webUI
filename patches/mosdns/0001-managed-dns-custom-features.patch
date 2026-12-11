@@ -4896,10 +4896,10 @@ index 989b8f7..926df09 100644
 +}
 diff --git a/plugin/executable/config_manager/plugin.go b/plugin/executable/config_manager/plugin.go
 new file mode 100644
-index 0000000..b1a6dc7
+index 0000000..9ea6d94
 --- /dev/null
 +++ b/plugin/executable/config_manager/plugin.go
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,347 @@
 +// Package config_manager exposes authenticated administration APIs for the
 +// mosdns config file: schema discovery, dry-run validation and hot reload.
 +//
@@ -4978,6 +4978,7 @@ index 0000000..b1a6dc7
 +	r.Get("/current", p.handleCurrent)
 +	r.Post("/validate", p.handleValidate)
 +	r.Post("/apply", p.handleApply)
++	r.Post("/write", p.handleWrite)
 +	r.Post("/reload", p.handleReload)
 +	return r
 +}
@@ -5159,6 +5160,40 @@ index 0000000..b1a6dc7
 +	p.lastReload = result
 +	p.lastError = ""
 +	writeJSON(w, http.StatusOK, map[string]any{"validation": validation, "reload": result})
++}
++
++// handleWrite writes a config file without reloading. It is used for
++// server/listener changes that need a full mosdns restart; validation cannot
++// accept those changes because they are intentionally rejected by hot reload.
++func (p *Plugin) handleWrite(w http.ResponseWriter, r *http.Request) {
++	data, err := io.ReadAll(io.LimitReader(r.Body, maxConfigBytes+1))
++	if err != nil {
++		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "read config body: "+err.Error())
++		return
++	}
++	if len(data) == 0 || len(data) > maxConfigBytes {
++		writeError(w, http.StatusRequestEntityTooLarge, "LIMIT_EXCEEDED", "config body must be 1..8388608 bytes")
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	previous, previousErr := os.ReadFile(p.args.ConfigFile)
++	mode := os.FileMode(0o640)
++	if info, statErr := os.Stat(p.args.ConfigFile); statErr == nil {
++		mode = info.Mode().Perm()
++	}
++	if err := writeFileAtomic(p.args.ConfigFile, data, mode); err != nil {
++		writeError(w, http.StatusInternalServerError, "CONFIG_WRITE_FAILED", err.Error())
++		return
++	}
++	if previousErr == nil {
++		_ = writeFileAtomic(p.args.ConfigFile+".bak", previous, mode)
++	}
++	writeJSON(w, http.StatusAccepted, map[string]any{
++		"config_file":      p.args.ConfigFile,
++		"config_sha256":    sha256Hex(data),
++		"restart_required": true,
++	})
 +}
 +
 +// writeFileAtomic writes data to a temp file in the same directory, fsyncs it

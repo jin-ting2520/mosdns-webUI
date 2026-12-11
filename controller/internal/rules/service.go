@@ -516,6 +516,13 @@ func (s *Service) Reconcile(ctx context.Context) (string, error) {
 	return "unchanged", nil
 }
 func (s *Service) publish(ctx context.Context, rules []Rule, adminID int64, requestID, ip string, rollbackFrom uint64) (Version, error) {
+	defer func() {
+		// Rule versions are only a rollback history: keep the active version plus
+		// the nine newest historical versions.
+		pruneCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.pruneRuleVersions(pruneCtx)
+	}()
 	sets, err := s.subscriptionSets(ctx)
 	if err != nil {
 		return Version{}, err
@@ -612,8 +619,47 @@ func (s *Service) publish(ctx context.Context, rules []Rule, adminID int64, requ
 	v.Status = statusActive
 	return v, nil
 }
-func (s *Service) finalize(ctx context.Context, version uint64) error {
-	var raw []byte
+// pruneRuleVersions keeps the active version and the newest nine historical
+// versions (10 total), removing their per-version rule rows first.
+func (s *Service) pruneRuleVersions(ctx context.Context) error {
+	rows, err := s.store.DB().QueryContext(ctx, `SELECT version FROM rule_versions WHERE status<>'active' ORDER BY version DESC LIMIT -1 OFFSET 9`)
+	if err != nil {
+		return err
+	}
+	versions := make([]uint64, 0, 16)
+	for rows.Next() {
+		var version uint64
+		if err := rows.Scan(&version); err != nil {
+			rows.Close()
+			return err
+		}
+		versions = append(versions, version)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(versions) == 0 {
+		return nil
+	}
+	tx, err := s.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, version := range versions {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM domain_rules WHERE version=?`, version); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM rule_versions WHERE version=? AND status<>'active'`, version); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Service) finalize(ctx context.Context, version uint64) error {	var raw []byte
 	if err := s.store.DB().QueryRowContext(ctx, `SELECT rules_json FROM rule_versions WHERE version=?`, version).Scan(&raw); err != nil {
 		return err
 	}

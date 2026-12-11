@@ -23,7 +23,7 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X github.com/managed-dns/controller/internal/version.ProjectVersion=${PROJECT_VERSION} -X github.com/managed-dns/controller/internal/version.GitCommit=${GIT_COMMIT} -X github.com/managed-dns/controller/internal/version.MosdnsBase=${MOSDNS_BASE} -X github.com/managed-dns/controller/internal/version.BuildTime=${BUILD_TIME}" -o /out/controller ./cmd/controller
 
 FROM alpine:3.22
-RUN apk add --no-cache ca-certificates wget && addgroup -S controller && adduser -S -G controller -u 10001 controller && mkdir -p /var/lib/mosdns-controller && chown controller:controller /var/lib/mosdns-controller
+RUN apk add --no-cache ca-certificates wget nftables && addgroup -S controller && adduser -S -G controller -u 10001 controller && mkdir -p /var/lib/mosdns-controller && chown controller:controller /var/lib/mosdns-controller
 COPY --from=builder /out/controller /usr/local/bin/controller
 USER controller
 EXPOSE 8080

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/managed-dns/controller/internal/mosdnsconfig"
 	"github.com/managed-dns/controller/internal/rules"
 )
 
@@ -58,6 +59,9 @@ type KindConfig struct {
 	TTL              int      `json:"ttl"`
 	Priority         int      `json:"priority"`
 	Apply            bool     `json:"apply"`
+	// ResolvedCIDRs is filled by a Cloudflare run and persisted with the run so
+	// apply can build an ip_set without refetching Cloudflare ranges.
+	ResolvedCIDRs []string `json:"resolved_cidrs,omitempty"`
 }
 
 type Config struct {
@@ -137,12 +141,33 @@ type Run struct {
 }
 
 type ApplyOutcome struct {
-	Kind      string       `json:"kind"`
-	Source    string       `json:"source"`
-	Version   rules.Version `json:"version"`
-	Applied   int          `json:"applied"`
-	Skipped   []string     `json:"skipped"`
-	RuleCount int          `json:"rule_count"`
+	Kind          string `json:"kind"`
+	Applied       bool   `json:"applied"`
+	ConfigVersion int64  `json:"config_version"`
+	ConfigSHA256  string `json:"config_sha256"`
+	ReloadMS      int64  `json:"reload_ms"`
+	PluginCount   int    `json:"plugin_count"`
+	RuleCount     int    `json:"rule_count"`
+	Message       string `json:"message,omitempty"`
+}
+
+// AppliedState records which run was installed into the mosdns black_hole
+// sequence for each kind.
+type AppliedState struct {
+	RunID       int64 `json:"run_id"`
+	AppliedAtMS int64 `json:"applied_at_ms"`
+}
+
+type appliedConfig struct {
+	Cloudflare *AppliedState `json:"cloudflare,omitempty"`
+	GitHub     *AppliedState `json:"github,omitempty"`
+}
+
+// ConfigManager is the subset of mosdnsconfig.Service used to install the
+// generated ip_set/black_hole plugin block into the managed mosdns config.
+type ConfigManager interface {
+	Snapshot(context.Context) (mosdnsconfig.Snapshot, error)
+	Apply(context.Context, mosdnsconfig.ApplyInput, int64) (mosdnsconfig.ApplyResult, error)
 }
 
 type activeRun struct {
@@ -153,14 +178,15 @@ type activeRun struct {
 type Service struct {
 	db     *sql.DB
 	rules  *rules.Service
+	config ConfigManager
 	logger *slog.Logger
 
 	mu     sync.Mutex
 	active map[string]*activeRun
 }
 
-func New(db *sql.DB, rulesService *rules.Service, logger *slog.Logger) *Service {
-	return &Service{db: db, rules: rulesService, logger: logger, active: make(map[string]*activeRun)}
+func New(db *sql.DB, rulesService *rules.Service, configManager ConfigManager, logger *slog.Logger) *Service {
+	return &Service{db: db, rules: rulesService, config: configManager, logger: logger, active: make(map[string]*activeRun)}
 }
 
 func (s *Service) Config(ctx context.Context) (Config, error) {
@@ -406,7 +432,10 @@ func (s *Service) execute(runID int64, kind string, profile KindConfig, active *
 		status = "failed"
 		errorText = "没有可用的测量结果"
 	}
-	if err := s.persistRun(context.Background(), runID, status, now, total, probed, len(results), errorText, results); err != nil {
+	active.mu.Lock()
+	profile = active.run.Config
+	active.mu.Unlock()
+	if err := s.persistRun(context.Background(), runID, status, now, total, probed, len(results), errorText, results, profile); err != nil {
 		s.logger.Error("persist ip preference run failed", "run_id", runID, "error", err)
 	}
 	active.mu.Lock()
@@ -465,6 +494,13 @@ func (s *Service) measureCloudflare(ctx context.Context, profile KindConfig, act
 	if len(prefixes) == 0 {
 		return nil, 0, 0, errors.New("no Cloudflare CIDR prefixes available")
 	}
+	resolved := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		resolved = append(resolved, prefix.String())
+	}
+	active.mu.Lock()
+	active.run.Config.ResolvedCIDRs = resolved
+	active.mu.Unlock()
 	count := profile.Concurrent * 8
 	if count < 200 {
 		count = 200
@@ -761,7 +797,7 @@ func uniqueStrings(values []string) []string {
 	return out
 }
 
-func (s *Service) persistRun(ctx context.Context, runID int64, status string, finishedAt int64, total, probed, succeeded int, errorText string, results []Result) error {
+func (s *Service) persistRun(ctx context.Context, runID int64, status string, finishedAt int64, total, probed, succeeded int, errorText string, results []Result, profile KindConfig) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -776,7 +812,7 @@ func (s *Service) persistRun(ctx context.Context, runID int64, status string, fi
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE ip_pref_runs SET status=?,finished_at_ms=?,total=?,probed=?,succeeded=?,error=? WHERE id=?`, status, finishedAt, total, probed, succeeded, errorText, runID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE ip_pref_runs SET status=?,finished_at_ms=?,total=?,probed=?,succeeded=?,error=?,config_json=? WHERE id=?`, status, finishedAt, total, probed, succeeded, errorText, mustJSON(profile), runID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -787,6 +823,14 @@ func boolInt(value bool) int {
 		return 1
 	}
 	return 0
+}
+
+func mustJSON(value any) string {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return "{}"
+	}
+	return string(data)
 }
 
 func (s *Service) Run(ctx context.Context, id int64) (Run, error) {
@@ -896,31 +940,169 @@ func (s *Service) Export(ctx context.Context, id int64, format string) (string, 
 	}
 }
 
-// Apply publishes the selected run results as mosdns answer rules.
+// Apply installs the selected run as an ip_set + black_hole response rewrite in
+// the managed mosdns config (the old answer-rule method is retired).
 func (s *Service) Apply(ctx context.Context, runID, adminID int64, requestID, clientIP string) (ApplyOutcome, error) {
+	if s.config == nil {
+		return ApplyOutcome{}, errors.New("mosdns 配置管理接口不可用，无法安装 black_hole 规则")
+	}
 	run, err := s.Run(ctx, runID)
 	if err != nil {
 		return ApplyOutcome{}, err
 	}
-	if run.Status == "running" {
-		return ApplyOutcome{}, errors.New("run is still in progress")
+	if run.Status != "succeeded" {
+		return ApplyOutcome{}, errors.New("只有成功的测速任务可以应用")
 	}
-	source := sourceCloudflare
-	if run.Kind == KindGitHub {
-		source = sourceGitHub
+	states, err := s.loadAppliedStates(ctx)
+	if err != nil {
+		return ApplyOutcome{}, err
 	}
-	profile := run.Config
-	if profile.TTL <= 0 {
-		profile.TTL = 300
+	states.set(run.Kind, AppliedState{RunID: runID, AppliedAtMS: time.Now().UnixMilli()})
+	outcome, err := s.installAppliedStates(ctx, states, adminID)
+	if err != nil {
+		return ApplyOutcome{}, err
 	}
-	if profile.Priority <= 0 {
-		profile.Priority = 100
+	outcome.Kind = run.Kind
+	outcome.Applied = true
+	// Best-effort cleanup of answer rules created by the old apply method.
+	if err := s.cleanupLegacyAnswerRules(ctx, adminID, requestID, clientIP); err != nil {
+		s.logger.Warn("cleanup legacy ip preference answer rules failed", "error", err)
 	}
+	return outcome, nil
+}
+
+// Clear removes one kind from the black_hole block and re-applies the config.
+func (s *Service) Clear(ctx context.Context, kind string, adminID int64) (ApplyOutcome, error) {
+	if s.config == nil {
+		return ApplyOutcome{}, errors.New("mosdns 配置管理接口不可用")
+	}
+	if kind != KindCloudflare && kind != KindGitHub {
+		return ApplyOutcome{}, ErrInvalidKind
+	}
+	states, err := s.loadAppliedStates(ctx)
+	if err != nil {
+		return ApplyOutcome{}, err
+	}
+	states.clear(kind)
+	outcome, err := s.installAppliedStates(ctx, states, adminID)
+	if err != nil {
+		return ApplyOutcome{}, err
+	}
+	outcome.Kind = kind
+	return outcome, nil
+}
+
+func (s *Service) Applied(ctx context.Context) (map[string]AppliedState, error) {
+	states, err := s.loadAppliedStates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]AppliedState)
+	if states.Cloudflare != nil {
+		result[KindCloudflare] = *states.Cloudflare
+	}
+	if states.GitHub != nil {
+		result[KindGitHub] = *states.GitHub
+	}
+	return result, nil
+}
+
+func (s *Service) installAppliedStates(ctx context.Context, states appliedConfig, adminID int64) (ApplyOutcome, error) {
+	snapshot, err := s.config.Snapshot(ctx)
+	if err != nil {
+		return ApplyOutcome{}, err
+	}
+	cf, gh, err := s.buildPlans(ctx, states)
+	if err != nil {
+		return ApplyOutcome{}, err
+	}
+	content, ruleCount, err := buildManagedConfigContent(snapshot.Current.Content, cf, gh)
+	if err != nil {
+		return ApplyOutcome{}, err
+	}
+	result, err := s.config.Apply(ctx, mosdnsconfig.ApplyInput{Content: content, ExpectedSHA256: snapshot.Current.ConfigSHA256}, adminID)
+	if err != nil {
+		return ApplyOutcome{}, err
+	}
+	if err := s.saveAppliedStates(ctx, states); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return ApplyOutcome{
+		ConfigVersion: result.Version.ID,
+		ConfigSHA256:  result.Reload.ConfigSHA256,
+		ReloadMS:      result.Reload.DurationMS,
+		PluginCount:   result.Reload.PluginCount,
+		RuleCount:     ruleCount,
+	}, nil
+}
+
+func (s *Service) buildPlans(ctx context.Context, states appliedConfig) (*cfPlan, []ghPlan, error) {
+	var cf *cfPlan
+	gh := make([]ghPlan, 0)
+	for kind, state := range map[string]*AppliedState{KindCloudflare: states.Cloudflare, KindGitHub: states.GitHub} {
+		if state == nil {
+			continue
+		}
+		run, err := s.loadRun(ctx, state.RunID)
+		if err != nil {
+			return nil, nil, err
+		}
+		selected := selectRunResults(run, run.Config)
+		if len(selected) == 0 {
+			return nil, nil, fmt.Errorf("%s 测速任务 #%d 没有可用结果", kind, state.RunID)
+		}
+		if kind == KindCloudflare {
+			plan := &cfPlan{CIDRs: run.Config.ResolvedCIDRs}
+			if len(plan.CIDRs) == 0 {
+				return nil, nil, errors.New("Cloudflare 测速任务缺少 IP 段信息，请重新运行测速")
+			}
+			for _, item := range selected {
+				if item.Family == 4 {
+					plan.IPv4 = append(plan.IPv4, item.IP)
+				} else {
+					plan.IPv6 = append(plan.IPv6, item.IP)
+				}
+			}
+			cf = plan
+			continue
+		}
+		byDomain := make(map[string]*ghPlan)
+		for _, item := range selected {
+			if item.Domain == "" {
+				continue
+			}
+			plan := byDomain[item.Domain]
+			if plan == nil {
+				plan = &ghPlan{Domain: item.Domain}
+				byDomain[item.Domain] = plan
+			}
+			if item.Family == 4 {
+				plan.IPv4 = append(plan.IPv4, item.IP)
+			} else {
+				plan.IPv6 = append(plan.IPv6, item.IP)
+			}
+		}
+		domains := make([]string, 0, len(byDomain))
+		for domain := range byDomain {
+			domains = append(domains, domain)
+		}
+		sort.Strings(domains)
+		for _, domain := range domains {
+			gh = append(gh, *byDomain[domain])
+		}
+	}
+	return cf, gh, nil
+}
+
+func selectRunResults(run Run, profile KindConfig) []Result {
 	selected := make([]Result, 0)
+	if profile.TopN <= 0 {
+		profile.TopN = 4
+	}
 	if run.Kind == KindCloudflare {
 		byFamily := map[int][]Result{}
 		for _, item := range run.Results {
-			if item.Error != "" {
+			if item.Error != "" || item.IP == "" {
 				continue
 			}
 			byFamily[item.Family] = append(byFamily[item.Family], item)
@@ -938,35 +1120,56 @@ func (s *Service) Apply(ctx context.Context, runID, adminID int64, requestID, cl
 			}
 			selected = append(selected, byFamily[family][:limit]...)
 		}
-	} else {
-		byDomain := make(map[string][]Result)
-		for _, item := range run.Results {
-			if item.Error != "" || !item.TLSOK || item.Domain == "" {
-				continue
-			}
-			byDomain[item.Domain] = append(byDomain[item.Domain], item)
+		return selected
+	}
+	byDomain := make(map[string][]Result)
+	for _, item := range run.Results {
+		if item.Error != "" || !item.TLSOK || item.Domain == "" || item.IP == "" {
+			continue
 		}
-		for domain := range byDomain {
-			sort.SliceStable(byDomain[domain], func(i, j int) bool { return byDomain[domain][i].LatencyMS < byDomain[domain][j].LatencyMS })
-			limit := profile.TopN
-			if limit > len(byDomain[domain]) {
-				limit = len(byDomain[domain])
-			}
-			selected = append(selected, byDomain[domain][:limit]...)
+		byDomain[item.Domain] = append(byDomain[item.Domain], item)
+	}
+	domains := make([]string, 0, len(byDomain))
+	for domain := range byDomain {
+		domains = append(domains, domain)
+	}
+	sort.Strings(domains)
+	for _, domain := range domains {
+		items := byDomain[domain]
+		sort.SliceStable(items, func(i, j int) bool { return items[i].LatencyMS < items[j].LatencyMS })
+		limit := profile.TopN
+		if limit > len(items) {
+			limit = len(items)
+		}
+		selected = append(selected, items[:limit]...)
+	}
+	return selected
+}
+
+func (s *Service) cleanupLegacyAnswerRules(ctx context.Context, adminID int64, requestID, clientIP string) error {
+	var errs []error
+	for _, source := range []string{sourceCloudflare, sourceGitHub} {
+		if _, _, _, err := s.rules.ReplaceSourceRules(ctx, source, nil, adminID, requestID, clientIP); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	if len(selected) == 0 {
-		return ApplyOutcome{}, errors.New("run has no usable result to apply")
+	return errors.Join(errs...)
+}
+
+func (c *appliedConfig) set(kind string, state AppliedState) {
+	if kind == KindGitHub {
+		c.GitHub = &state
+		return
 	}
-	generated := buildAnswerRules(run.Kind, profile, selected)
-	if len(generated) == 0 {
-		return ApplyOutcome{}, errors.New("no answer rules could be generated from this run")
+	c.Cloudflare = &state
+}
+
+func (c *appliedConfig) clear(kind string) {
+	if kind == KindGitHub {
+		c.GitHub = nil
+		return
 	}
-	version, applied, skipped, err := s.rules.ReplaceSourceRules(ctx, source, generated, adminID, requestID, clientIP)
-	if err != nil {
-		return ApplyOutcome{}, err
-	}
-	return ApplyOutcome{Kind: run.Kind, Source: source, Version: version, Applied: applied, Skipped: skipped, RuleCount: len(generated)}, nil
+	c.Cloudflare = nil
 }
 
 // StartScheduler periodically refreshes enabled profiles according to their

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NAlert, NButton, NCard, NInput, NInputNumber, NProgress, NSelect, NSwitch, NTag } from 'naive-ui'
-import { api, type ApiError, type IPPrefConfig, type IPPrefKindConfig, type IPPrefRun } from '@/lib/api'
+import { api, type ApiError, type IPPrefAppliedState, type IPPrefConfig, type IPPrefKindConfig, type IPPrefRun } from '@/lib/api'
 import { notify } from '@/lib/notify'
 import { confirmAction } from '@/lib/dialog'
 
@@ -14,15 +14,18 @@ const starting = ref(false)
 const config = ref<IPPrefConfig | null>(null)
 const activeKind = ref<Kind>('cloudflare')
 const runs = ref<IPPrefRun[]>([])
+const applied = ref<Record<string, IPPrefAppliedState>>({})
 const selectedRun = ref<IPPrefRun | null>(null)
 let pollTimer: number | undefined
 
 const kindMeta = {
-  cloudflare: { label: 'Cloudflare 优选 IP', source: 'ip-pref:cloudflare', hint: '从 Cloudflare 官方 IP 段抽样测速，下载测速后选出低延迟高带宽 IP；可导出或发布为 answer 规则。' },
-  github: { label: 'GitHub Hosts 优化', source: 'ip-pref:github', hint: '通过 DoH 解析 GitHub 域名并做 TCP + TLS 证书校验测速，为每个域名选出最快 IP；可导出 hosts 或发布为 answer 规则。' },
+  cloudflare: { label: 'Cloudflare 优选 IP', source: 'ip-pref:cloudflare', hint: '从 Cloudflare 官方 IP 段抽样测速，下载测速后选出低延迟高带宽 IP；应用时通过 ip_set + black_hole 改写响应 IP。' },
+  github: { label: 'GitHub Hosts 优化', source: 'ip-pref:github', hint: '通过 DoH 解析 GitHub 域名并做 TCP + TLS 证书校验测速，为每个域名选出最快 IP；应用时通过 black_hole 按域名改写响应 IP。' },
 }
 
 const profile = computed<IPPrefKindConfig | null>(() => (config.value ? config.value[activeKind.value] : null))
+const filteredRuns = computed(() => runs.value.filter((run) => run.kind === activeKind.value))
+const activeApplied = computed(() => applied.value[activeKind.value])
 const intervalHours = computed({
   get: () => (profile.value ? Math.round(profile.value.interval_seconds / 360) / 10 : 0),
   set: (value: number) => updateProfile('interval_seconds', Math.max(0, Math.round(value * 3600))),
@@ -56,16 +59,24 @@ function progressPercent(run: IPPrefRun): number { return run.total > 0 ? Math.m
 async function load() {
   loading.value = true
   try {
-    const [cfg, runList] = await Promise.all([api.ipPrefConfig(), api.ipPrefRuns(20)])
+    const [cfg, runList, appliedState] = await Promise.all([api.ipPrefConfig(), api.ipPrefRuns(20), api.ipPrefApplied()])
     config.value = cfg
     runs.value = runList.items ?? []
-    if (!selectedRun.value && runs.value.length) await selectRun(runs.value[0]!)
+    applied.value = appliedState ?? {}
+    const latest = runs.value.find((run) => run.kind === activeKind.value)
+    if (latest) await selectRun(latest)
   } catch (error) {
     notify.error(error instanceof Error ? error.message : '无法加载优选 IP 配置')
   } finally {
     loading.value = false
   }
 }
+
+watch(activeKind, async (kind) => {
+  const latest = runs.value.find((run) => run.kind === kind)
+  if (latest) await selectRun(latest)
+  else selectedRun.value = null
+})
 
 async function save() {
   if (!config.value) return
@@ -130,14 +141,32 @@ function schedulePoll() {
 async function applyRun() {
   const run = selectedRun.value
   if (!run || run.status !== 'succeeded') return
-  if (!await confirmAction('将用本次测速结果替换该来源此前生成的 answer 规则并立即发布；手工创建的同名解析规则不会覆盖。继续？', { title: '发布优选 IP 规则', positiveText: '发布规则' })) return
+  if (!await confirmAction('将通过 mosdns 的 ip_set + black_hole 插件把匹配响应的 IP 改写为本次优选 IP（热重载，不重启监听）；同一类型再次应用会替换旧规则。继续？', { title: '应用优选 IP（black_hole）', positiveText: '应用并热重载' })) return
   applying.value = true
   try {
     const outcome = await api.applyIPPrefRun(run.id)
-    const skipped = outcome.skipped?.length ? `，跳过 ${outcome.skipped.length} 条与手工规则冲突的域名` : ''
-    notify.success(`已发布版本 ${outcome.version.version}：${outcome.applied} 条 answer 规则${skipped}`)
+    applied.value = { ...applied.value, [run.kind]: { run_id: run.id, applied_at_ms: Date.now() } }
+    notify.success(`已应用 black_hole 规则（配置版本 ${outcome.config_version}，${outcome.rule_count} 条匹配规则，热重载 ${outcome.reload_ms} ms）`)
   } catch (error) {
-    notify.error(error instanceof Error ? error.message : '发布优选 IP 规则失败')
+    notify.error(error instanceof Error ? error.message : '应用优选 IP 规则失败')
+  } finally {
+    applying.value = false
+  }
+}
+
+async function clearApplied() {
+  const kind = activeKind.value
+  if (!activeApplied.value) { notify.warning('当前类型没有已应用的优选 IP 规则'); return }
+  if (!await confirmAction('将移除该类型的 ip_set/black_hole 规则并热重载 mosdns，继续？', { title: '清除已应用优选 IP', positiveText: '清除并热重载' })) return
+  applying.value = true
+  try {
+    await api.clearIPPrefApplied(kind)
+    const next = { ...applied.value }
+    delete next[kind]
+    applied.value = next
+    notify.success('已清除该类型的 black_hole 规则')
+  } catch (error) {
+    notify.error(error instanceof Error ? error.message : '清除失败')
   } finally {
     applying.value = false
   }
@@ -207,7 +236,8 @@ onUnmounted(() => { if (pollTimer) window.clearTimeout(pollTimer) })
             <NTag size="small" :type="statusTagType(selectedRun.status)">{{ selectedRun.status }}</NTag>
           </div>
           <div class="inline-controls">
-            <NButton size="small" :disabled="selectedRun.status !== 'succeeded'" @click="applyRun">发布为 answer 规则</NButton>
+            <NButton size="small" type="primary" :loading="applying" :disabled="selectedRun.status !== 'succeeded'" @click="applyRun">应用 black_hole 规则</NButton>
+            <NButton size="small" :disabled="!activeApplied" @click="clearApplied">清除已应用</NButton>
             <NButton size="small" :disabled="selectedRun.status !== 'succeeded'" @click="exportRun('hosts')">导出 hosts</NButton>
             <NButton size="small" :disabled="selectedRun.status !== 'succeeded'" @click="exportRun('csv')">导出 CSV</NButton>
             <NButton size="small" :disabled="selectedRun.status !== 'succeeded'" @click="exportRun('json')">导出 JSON</NButton>
@@ -215,6 +245,7 @@ onUnmounted(() => { if (pollTimer) window.clearTimeout(pollTimer) })
         </div>
       </template>
       <div class="ip-run-summary">
+        <span v-if="activeApplied">已应用运行 #{{ activeApplied.run_id }}（{{ formatTime(activeApplied.applied_at_ms) }}）</span>
         <span>进度：{{ selectedRun.probed }}/{{ selectedRun.total }}（可用 {{ selectedRun.succeeded }}）</span>
         <span>开始：{{ formatTime(selectedRun.started_at_ms) }}</span>
         <span>结束：{{ formatTime(selectedRun.finished_at_ms) }}</span>
@@ -242,12 +273,12 @@ onUnmounted(() => { if (pollTimer) window.clearTimeout(pollTimer) })
       </div>
     </NCard>
 
-    <NCard size="small" title="测速历史" class="ip-history-card">
+    <NCard size="small" :title="`测速历史（${kindMeta[activeKind].label}）`" class="ip-history-card">
       <div class="table-wrap">
         <table>
           <thead><tr><th>#</th><th>类型</th><th>状态</th><th>进度</th><th>可用</th><th>开始</th><th>结束</th><th></th></tr></thead>
           <tbody>
-            <tr v-for="run in runs" :key="run.id">
+            <tr v-for="run in filteredRuns" :key="run.id">
               <td>{{ run.id }}</td>
               <td>{{ run.kind === 'cloudflare' ? 'Cloudflare' : 'GitHub' }}</td>
               <td><NTag size="small" :type="statusTagType(run.status)">{{ run.status }}</NTag></td>
@@ -257,7 +288,7 @@ onUnmounted(() => { if (pollTimer) window.clearTimeout(pollTimer) })
               <td>{{ formatTime(run.finished_at_ms) }}</td>
               <td><NButton size="tiny" @click="selectRun(run)">查看</NButton></td>
             </tr>
-            <tr v-if="!runs.length"><td colspan="8" class="empty-cell">暂无测速记录</td></tr>
+            <tr v-if="!filteredRuns.length"><td colspan="8" class="empty-cell">该类型暂无测速记录</td></tr>
           </tbody>
         </table>
       </div>

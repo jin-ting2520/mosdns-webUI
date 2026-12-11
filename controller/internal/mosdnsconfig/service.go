@@ -35,6 +35,7 @@ type Client interface {
 	ConfigCurrent(context.Context) (mosdnsclient.ConfigFile, error)
 	ConfigValidate(context.Context, []byte) (mosdnsclient.ConfigValidation, error)
 	ConfigApply(context.Context, []byte) (mosdnsclient.ConfigApplyResult, error)
+	ConfigWrite(context.Context, []byte) (mosdnsclient.ConfigWriteResult, error)
 }
 
 type Version struct {

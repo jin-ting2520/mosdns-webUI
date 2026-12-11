@@ -2,12 +2,38 @@
 import { computed, onMounted, ref } from 'vue'
 import { NAlert, NButton, NCard, NInput, NTag } from 'naive-ui'
 import { parse as parseYAML, stringify as stringifyYAML } from 'yaml'
-import { api, type ApiError, type MosdnsConfigSchema, type MosdnsConfigSnapshot, type MosdnsConfigValidation, type MosdnsConfigVersion, type PluginSchema, type SchemaField } from '@/lib/api'
+import { api, type ApiError, type MosdnsConfigSchema, type MosdnsConfigSnapshot, type MosdnsConfigValidation, type MosdnsConfigVersion, type SchemaField } from '@/lib/api'
 import { notify } from '@/lib/notify'
 import { confirmAction } from '@/lib/dialog'
 import ConfigFieldEditor from '@/components/ConfigFieldEditor.vue'
 
-type PluginConfig = { tag: string; type: string; args: unknown }
+type GlobalField = { key: string; label: string; hint?: string }
+type GlobalSection = { key: string; title: string; description: string; fields: GlobalField[] }
+
+const globalSections: GlobalSection[] = [
+  {
+    key: 'log',
+    title: '日志',
+    description: 'mosdns 运行日志配置。修改后热重载生效。',
+    fields: [
+      { key: 'level', label: '日志级别', hint: 'trace / debug / info / warn / error' },
+      { key: 'file', label: '日志文件', hint: '留空输出到 stderr，通常由 systemd 收集' },
+      { key: 'production', label: '生产模式', hint: '开启后使用 JSON 结构化日志' },
+    ],
+  },
+  {
+    key: 'api',
+    title: '内部 API',
+    description: '控制器和 mosdns 插件调用的内部 HTTP API，只应监听本机或容器内网。',
+    fields: [{ key: 'http', label: 'HTTP 监听地址' }],
+  },
+  {
+    key: 'include',
+    title: '额外配置文件',
+    description: '可选：把额外的 YAML 文件合并进配置（路径相对配置文件目录或绝对路径）。',
+    fields: [{ key: '__array__', label: 'include 文件列表' }],
+  },
+]
 
 const loading = ref(false)
 const saving = ref(false)
@@ -20,27 +46,19 @@ const versions = ref<MosdnsConfigVersion[]>([])
 const mode = ref<'form' | 'yaml'>('form')
 const rawYAML = ref('')
 const yamlError = ref('')
-const configObject = ref<Record<string, unknown>>({ plugins: [] })
+const configObject = ref<Record<string, unknown>>({})
 const validation = ref<MosdnsConfigValidation | null>(null)
 const validationError = ref('')
-const argsDrafts = ref<Record<number, string>>({})
 
-const pluginSchemas = computed<Record<string, PluginSchema>>(() => Object.fromEntries((schema.value?.plugin_types ?? []).map((item) => [item.type, item])))
-const pluginOptions = computed(() => (schema.value?.plugin_types ?? []).map((item) => ({ label: item.type, value: item.type })))
-const topFields = computed(() => (schema.value?.top_level ?? []).filter((field) => field.yaml !== 'plugins'))
-const plugins = computed<PluginConfig[]>(() => (Array.isArray(configObject.value.plugins) ? (configObject.value.plugins as PluginConfig[]) : []))
+const topFields = computed(() => schema.value?.top_level ?? [])
 
 function normalizeConfig(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('配置必须是 YAML 映射（对象）')
-  const config = { ...(value as Record<string, unknown>) }
-  config.plugins = Array.isArray(config.plugins) ? (config.plugins as unknown[]).map((item) => ({ ...(item as Record<string, unknown>) })) : []
-  return config
+  return { ...(value as Record<string, unknown>) }
 }
-
 function contentText(): string {
   return mode.value === 'yaml' ? rawYAML.value : stringifyYAML(configObject.value)
 }
-
 function parseIntoForm(content: string) {
   try {
     configObject.value = normalizeConfig(parseYAML(content))
@@ -49,64 +67,31 @@ function parseIntoForm(content: string) {
     yamlError.value = `YAML 无效：${error instanceof Error ? error.message : String(error)}`
   }
 }
-
-function setTopField(field: SchemaField, value: unknown) {
-  configObject.value = { ...configObject.value, [field.yaml]: value }
+function sectionNode(section: GlobalSection): Record<string, unknown> {
+  const value = configObject.value[section.key]
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>
+  return {}
 }
-
-function pluginSchema(type: string): PluginSchema | undefined { return pluginSchemas.value[type] }
-function hasStructuredArgs(type: string): boolean {
-  const plugin = pluginSchema(type)
-  return !!plugin && plugin.fields.length > 0
+function schemaFieldFor(section: GlobalSection, key: string): SchemaField {
+  const sectionField = topFields.value.find((field) => field.yaml === section.key)
+  if (key === '__array__') return sectionField ?? { name: section.key, yaml: section.key, type: 'array', items: { name: 'path', yaml: 'path', type: 'string' } }
+  const child = sectionField?.fields?.find((field) => field.yaml === key)
+  return child ?? { name: key, yaml: key, type: 'string' }
 }
-function pluginArgsField(type: string): SchemaField {
-  const plugin = pluginSchema(type)
-  return { name: 'Args', yaml: 'args', type: 'object', kind: 'object', fields: plugin?.fields ?? [] }
+function valueFor(section: GlobalSection, key: string): unknown {
+  if (key === '__array__') return configObject.value[section.key]
+  return sectionNode(section)[key]
 }
-
-function updatePlugin(index: number, patch: Partial<PluginConfig>) {
-  const list = [...plugins.value]
-  list[index] = { ...list[index]!, ...patch }
-  configObject.value = { ...configObject.value, plugins: list }
-}
-function updatePluginType(index: number, type: string) {
-  const plugin = pluginSchemas.value[type]
-  updatePlugin(index, { type, args: plugin && plugin.fields.length ? (plugins.value[index]?.args ?? {}) : (plugins.value[index]?.args ?? '') })
-  const drafts = { ...argsDrafts.value }
-  delete drafts[index]
-  argsDrafts.value = drafts
-}
-function updatePluginArgs(index: number, args: unknown) { updatePlugin(index, { args }) }
-function pluginArgsJSON(index: number): string {
-  if (argsDrafts.value[index] !== undefined) return argsDrafts.value[index]!
-  const args = plugins.value[index]?.args
-  try { return JSON.stringify(args ?? {}, null, 2) } catch { return '' }
-}
-function updatePluginArgsJSON(index: number, text: string) {
-  argsDrafts.value = { ...argsDrafts.value, [index]: text }
-  try {
-    updatePluginArgs(index, text.trim() === '' ? {} : JSON.parse(text))
-    validationError.value = ''
-  } catch (error) {
-    validationError.value = `插件参数 JSON 无效：${error instanceof Error ? error.message : String(error)}`
+function setGlobalValue(section: GlobalSection, key: string, value: unknown) {
+  if (key === '__array__') {
+    configObject.value = { ...configObject.value, [section.key]: value }
+    return
   }
-}
-function addPlugin() {
-  const type = pluginOptions.value[0]?.value ?? 'sequence'
-  const list = [...plugins.value]
-  list.push({ tag: `plugin_${list.length + 1}`, type, args: pluginSchema(type)?.fields.length ? {} : '' })
-  configObject.value = { ...configObject.value, plugins: list }
-}
-function removePlugin(index: number) {
-  configObject.value = { ...configObject.value, plugins: plugins.value.filter((_, i) => i !== index) }
-}
-function movePlugin(index: number, delta: number) {
-  const target = index + delta
-  const list = [...plugins.value]
-  if (target < 0 || target >= list.length) return
-  const [item] = list.splice(index, 1)
-  if (item) list.splice(target, 0, item)
-  configObject.value = { ...configObject.value, plugins: list }
+  const current = sectionNode(section)
+  const next = { ...current }
+  if (value === undefined) delete next[key]
+  else next[key] = value
+  configObject.value = { ...configObject.value, [section.key]: next }
 }
 function switchMode(next: 'form' | 'yaml') {
   if (next === mode.value) return
@@ -123,7 +108,7 @@ async function load() {
   loading.value = true
   unavailable.value = ''
   try {
-    const [nextSnapshot, nextSchema, nextVersions] = await Promise.all([api.mosdnsConfig(), api.mosdnsConfigSchema(), api.mosdnsConfigVersions(50)])
+    const [nextSnapshot, nextSchema, nextVersions] = await Promise.all([api.mosdnsConfig(), api.mosdnsConfigSchema(), api.mosdnsConfigVersions(10)])
     snapshot.value = nextSnapshot
     schema.value = nextSchema
     versions.value = nextVersions.items
@@ -155,7 +140,7 @@ async function validate() {
 
 async function apply() {
   if (mode.value === 'yaml' && yamlError.value) { notify.error('YAML 存在语法错误，请先修正'); return }
-  if (!await confirmAction('将把整个 mosdns 配置原子写入并热重载插件图（DNS 监听保持不变）。继续？', { title: '应用 mosdns 配置', positiveText: '校验并应用' })) return
+  if (!await confirmAction('将把完整 mosdns 配置原子写入并热重载插件图（DNS 监听保持不变）。继续？', { title: '应用 mosdns 配置', positiveText: '校验并应用' })) return
   saving.value = true
   validation.value = null
   validationError.value = ''
@@ -210,9 +195,10 @@ onMounted(load)
 <template>
   <section class="page">
     <header class="page-heading">
-      <div><p class="eyebrow">数据面配置</p><h1>mosdns 配置</h1></div>
+      <div><p class="eyebrow">数据面配置</p><h1>mosdns 全局配置</h1></div>
       <div class="inline-controls">
         <NButton :loading="loading" @click="load">刷新</NButton>
+        <NButton :type="mode === 'yaml' ? 'primary' : 'default'" :disabled="!schema" @click="switchMode(mode === 'form' ? 'yaml' : 'form')">{{ mode === 'form' ? '高级：完整 YAML' : '返回全局配置' }}</NButton>
         <NButton :loading="validating" :disabled="loading || !schema" @click="validate">校验</NButton>
         <NButton type="primary" :loading="saving" :disabled="loading || !schema" @click="apply">校验并热重载</NButton>
       </div>
@@ -220,6 +206,9 @@ onMounted(load)
 
     <NAlert v-if="unavailable" type="warning" class="form-alert" :show-icon="true">{{ unavailable }}</NAlert>
     <NAlert v-if="restartNotice" type="error" class="form-alert" :show-icon="true">{{ restartNotice }}</NAlert>
+    <NAlert type="info" class="form-alert" :show-icon="true">
+      当前使用 <strong>mosdns v5 配置格式</strong>（顶层 <code>log</code> / <code>api</code> / <code>include</code> / <code>plugins</code>）。本页只保留常用全局配置；插件参数请在「规则管理」「上游 DNS」「系统设置」中维护，避免重复配置。
+    </NAlert>
 
     <div v-if="snapshot" class="config-status-grid">
       <NCard size="small" title="运行状态">
@@ -232,12 +221,9 @@ onMounted(load)
           <dt>最近热重载</dt><dd>{{ snapshot.status.last_reload_error || (snapshot.status.last_reload_duration_ms !== undefined ? `${snapshot.status.last_reload_duration_ms} ms` : '-') }}</dd>
         </dl>
       </NCard>
-      <NCard size="small" title="编辑方式">
-        <div class="config-mode-switch">
-          <NButton :type="mode === 'form' ? 'primary' : 'default'" size="small" @click="switchMode('form')">可视化表单</NButton>
-          <NButton :type="mode === 'yaml' ? 'primary' : 'default'" size="small" @click="switchMode('yaml')">YAML 高级编辑</NButton>
-        </div>
-        <p class="field-hint">表单根据 mosdns 插件参数 schema 自动生成；复杂/未覆盖参数请使用 YAML 模式。监听地址等 server 插件变更会提示需要重启 mosdns。</p>
+      <NCard size="small" title="说明">
+        <p class="field-hint">表单模式只显示全局配置项，保存时会保留完整 <code>plugins</code> 配置。需要编辑插件或排查配置时再切换到「高级：完整 YAML」。</p>
+        <p class="field-hint">监听端口与 53 端口重定向开关已移动到「系统设置」。</p>
       </NCard>
     </div>
 
@@ -249,50 +235,24 @@ onMounted(load)
       </NAlert>
 
       <div v-if="mode === 'yaml'" class="config-yaml-editor">
-        <NInput v-model:value="rawYAML" type="textarea" :autosize="{ minRows: 18, maxRows: 40 }" placeholder="mosdns config.yaml" class="mono" />
+        <NInput v-model:value="rawYAML" type="textarea" :autosize="{ minRows: 20, maxRows: 44 }" placeholder="mosdns config.yaml" class="mono" />
         <p v-if="yamlError" class="field-hint schema-error">{{ yamlError }}</p>
       </div>
 
       <template v-else>
-        <NCard size="small" title="顶层配置">
-          <div class="config-top-fields">
-            <div v-for="field in topFields" :key="field.yaml" class="schema-field">
-              <label>{{ field.yaml }}<small class="muted">（{{ field.type }}）</small></label>
-              <ConfigFieldEditor :field="field" :model-value="configObject[field.yaml]" @update:model-value="(value) => setTopField(field, value)" />
+        <NCard v-for="section in globalSections" :key="section.key" size="small" :title="section.title" class="config-global-card">
+          <p class="field-hint config-global-description">{{ section.description }}</p>
+          <div class="config-global-grid">
+            <div v-for="field in section.fields" :key="field.key" class="schema-field">
+              <label>{{ field.label }}<small class="muted">（{{ field.key === '__array__' ? section.key : field.key }}）</small></label>
+              <ConfigFieldEditor :field="schemaFieldFor(section, field.key)" :model-value="valueFor(section, field.key)" @update:model-value="(value) => setGlobalValue(section, field.key, value)" />
+              <p v-if="field.hint" class="field-hint">{{ field.hint }}</p>
             </div>
           </div>
         </NCard>
-
-        <div class="config-plugin-heading">
-          <h2>插件列表<span class="muted">（{{ plugins.length }}）</span></h2>
-          <NButton size="small" dashed @click="addPlugin">添加插件</NButton>
-        </div>
-        <div class="config-plugin-list">
-          <NCard v-for="(plugin, index) in plugins" :key="index" size="small" class="config-plugin-card">
-            <template #header>
-              <div class="config-plugin-header">
-                <NInput :value="plugin.tag" size="small" class="config-plugin-tag" placeholder="tag" @update:value="(value) => updatePlugin(index, { tag: value })" />
-                <NSelect :value="plugin.type" size="small" :options="pluginOptions" filterable @update:value="(value: string) => updatePluginType(index, value)" />
-                <div class="inline-controls">
-                  <NButton size="tiny" quaternary :disabled="index === 0" @click="movePlugin(index, -1)">上移</NButton>
-                  <NButton size="tiny" quaternary :disabled="index === plugins.length - 1" @click="movePlugin(index, 1)">下移</NButton>
-                  <NButton size="tiny" type="error" secondary @click="removePlugin(index)">删除</NButton>
-                </div>
-              </div>
-            </template>
-            <div v-if="hasStructuredArgs(plugin.type)" class="config-plugin-args">
-              <ConfigFieldEditor :field="pluginArgsField(plugin.type)" :model-value="plugin.args" @update:model-value="(value) => updatePluginArgs(index, value)" />
-            </div>
-            <div v-else class="config-plugin-args">
-              <label class="schema-field-label">args（JSON；该插件参数不是结构体，使用原始 JSON 编辑）</label>
-              <NInput :value="pluginArgsJSON(index)" type="textarea" :autosize="{ minRows: 3, maxRows: 16 }" @update:value="(text) => updatePluginArgsJSON(index, text)" />
-            </div>
-          </NCard>
-          <p v-if="!plugins.length" class="muted">暂无插件配置</p>
-        </div>
       </template>
 
-      <NCard size="small" title="配置版本历史" class="config-history">
+      <NCard size="small" title="配置版本历史（仅保留最近 10 条）" class="config-history">
         <div class="table-wrap">
           <table>
             <thead><tr><th>#</th><th>sha256</th><th>状态</th><th>操作人</th><th>创建时间</th><th>应用时间</th><th></th></tr></thead>

@@ -10,6 +10,8 @@ const updating = ref(false)
 const status = ref<GeodataStatus | null>(null)
 const settings = ref<GeodataSettings>({ enabled: false, update_hour: 4, geoip_type: 'full', github_proxy: '', geosite_url: '', geoip_url: '', refresh_ad_sources: true })
 let pollTimer: ReturnType<typeof setInterval> | undefined
+let pollStartedAt = 0
+const MAX_POLL_MS = 10 * 60 * 1000
 
 const hourOptions = Array.from({ length: 24 }, (_, hour) => ({ label: `${hour}:00`, value: hour }))
 const geoIPTypeOptions = [
@@ -95,7 +97,7 @@ onBeforeUnmount(stopPolling)
       <div><p class="eyebrow">GeoData</p><h1>更新广告规则、GeoIP &amp; GeoSet 数据库</h1></div>
       <div class="inline-controls">
         <NButton :loading="loading || updating" @click="load">刷新状态</NButton>
-        <NButton type="primary" :loading="updating" :disabled="loading" @click="updateNow">检查并更新</NButton>
+        <NButton :type="updating ? 'default' : 'primary'" :disabled="loading || updating" @click="updateNow">{{ updating ? '正在更新…' : '检查并更新' }}</NButton>
       </div>
     </header>
     <p class="field-hint">通过定时任务自动更新 GeoIP 和 GeoSet 数据库以及广告过滤规则；同时会刷新文本域名订阅链接。GeoSite 分类可直接用于路由规则订阅。</p>
@@ -121,7 +123,7 @@ onBeforeUnmount(stopPolling)
       </NCard>
     </div>
 
-    <NAlert v-if="status?.last_error" type="error" class="form-alert" :show-icon="true">最近一次更新失败：{{ status.last_error }}</NAlert>
+    <NAlert v-if="updating" type="info" class="form-alert" :show-icon="true">正在更新数据库：{{ status?.progress || '准备下载 GeoSet/GeoIP 数据库…' }}。GeoSet 约 11 MB、GeoIP 约 16 MB，超时或镜像较慢时可能需要 1–3 分钟。</NAlert><NAlert v-if="status?.last_error && !updating" type="error" class="form-alert" :show-icon="true">最近一次更新失败：{{ status.last_error }}</NAlert>
 
     <NCard size="small" title="自动更新设置" class="geodata-settings-card">
       <div class="geodata-form">

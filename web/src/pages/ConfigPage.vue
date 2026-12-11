@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { NAlert, NButton, NCard, NInput, NTag } from 'naive-ui'
 import { parse as parseYAML, stringify as stringifyYAML } from 'yaml'
-import { api, type ApiError, type MosdnsConfigSchema, type MosdnsConfigSnapshot, type MosdnsConfigValidation, type MosdnsConfigVersion, type SchemaField } from '@/lib/api'
+import { api, type ApiError, type MosdnsConfigSchema, type MosdnsConfigSnapshot, type MosdnsConfigValidation, type MosdnsConfigVersion, type SchemaField, type SystemStatus } from '@/lib/api'
 import { notify } from '@/lib/notify'
 import { confirmAction } from '@/lib/dialog'
 import ConfigFieldEditor from '@/components/ConfigFieldEditor.vue'
@@ -11,14 +12,15 @@ import DnsSettingsPanel from '@/components/DnsSettingsPanel.vue'
 type GlobalField = { key: string; label: string; hint?: string }
 type GlobalSection = { key: string; title: string; description: string; fields: GlobalField[] }
 
+const router = useRouter()
 const globalSections: GlobalSection[] = [
   {
     key: 'log',
     title: '日志',
-    description: 'mosdns 运行日志配置。修改后热重载生效。',
+    description: 'mosdns 启动日志配置。修改会写入 YAML，但日志输出属于启动配置，需要重启 mosdns 才会切换。',
     fields: [
       { key: 'level', label: '日志级别', hint: 'trace / debug / info / warn / error' },
-      { key: 'file', label: '日志文件', hint: '留空输出到 stderr，通常由 systemd 收集' },
+      { key: 'file', label: '日志文件', hint: '留空输出到 stderr（推荐，由 journald 收集）；如需文件请使用 /var/lib/mosdns/mosdns.log，服务对 /var/log 无写权限' },
       { key: 'production', label: '生产模式', hint: '开启后使用 JSON 结构化日志' },
     ],
   },
@@ -50,6 +52,10 @@ const yamlError = ref('')
 const configObject = ref<Record<string, unknown>>({})
 const validation = ref<MosdnsConfigValidation | null>(null)
 const validationError = ref('')
+const dirty = ref(false)
+const runtimeStatus = ref<SystemStatus | null>(null)
+const runtimeRegistry = ref<{ version: number; default_group_id: string } | null>(null)
+const runtimeApplied = ref<Record<string, { run_id: number; applied_at_ms: number }>>({})
 
 const topFields = computed(() => schema.value?.top_level ?? [])
 
@@ -83,7 +89,10 @@ function valueFor(section: GlobalSection, key: string): unknown {
   if (key === '__array__') return configObject.value[section.key]
   return sectionNode(section)[key]
 }
+function markDirty() { dirty.value = true }
+function go(path: string) { void router.push(path) }
 function setGlobalValue(section: GlobalSection, key: string, value: unknown) {
+  dirty.value = true
   if (key === '__array__') {
     configObject.value = { ...configObject.value, [section.key]: value }
     return
@@ -94,6 +103,7 @@ function setGlobalValue(section: GlobalSection, key: string, value: unknown) {
   else next[key] = value
   configObject.value = { ...configObject.value, [section.key]: next }
 }
+function onRawInput(value: string) { rawYAML.value = value; dirty.value = true }
 function switchMode(next: 'form' | 'yaml') {
   if (next === mode.value) return
   if (next === 'form') {
@@ -196,19 +206,23 @@ onMounted(load)
 <template>
   <section class="page">
     <header class="page-heading">
-      <div><p class="eyebrow">数据面配置</p><h1>mosdns 全局配置</h1></div>
+      <div><p class="eyebrow">数据面配置</p><h1>mosdns 启动配置</h1></div>
       <div class="inline-controls">
         <NButton :loading="loading" @click="load">刷新</NButton>
         <NButton :type="mode === 'yaml' ? 'primary' : 'default'" :disabled="!schema" @click="switchMode(mode === 'form' ? 'yaml' : 'form')">{{ mode === 'form' ? '高级：完整 YAML' : '返回全局配置' }}</NButton>
+        <NTag v-if="dirty" type="warning" size="small">有未保存修改</NTag>
         <NButton :loading="validating" :disabled="loading || !schema" @click="validate">校验</NButton>
-        <NButton type="primary" :loading="saving" :disabled="loading || !schema" @click="apply">校验并热重载</NButton>
+        <NButton type="primary" :loading="saving" :disabled="loading || !schema" @click="apply">保存全局配置并热重载</NButton>
       </div>
     </header>
 
     <NAlert v-if="unavailable" type="warning" class="form-alert" :show-icon="true">{{ unavailable }}</NAlert>
     <NAlert v-if="restartNotice" type="error" class="form-alert" :show-icon="true">{{ restartNotice }}</NAlert>
     <NAlert type="info" class="form-alert" :show-icon="true">
-      当前使用 <strong>mosdns v5 配置格式</strong>。官方 v5 的顶层全局配置只有 <code>log</code>（level/file/production）、<code>api</code>（http）、<code>include</code> 和 <code>plugins</code> 四类；本页覆盖前三类，插件参数请到「规则管理」「上游 DNS」和本页下方 DNS 设置中维护，避免重复配置。
+      当前使用 <strong>mosdns v5 配置格式</strong>。官方 v5 的顶层全局配置只有 <code>log</code>（level/file/production）、<code>api</code>（http）、<code>include</code> 和 <code>plugins</code> 四类；本页管理启动配置和全局日志/API/include。
+    </NAlert>
+    <NAlert type="warning" class="form-alert" :show-icon="true">
+      规则和上游组<strong>不会写进这个 YAML</strong>：它们由 WebUI 通过 mosdns 动态插件 API 热更新，并持久化到 <code>/var/lib/mosdns/dynamic-rules.json</code> 与上游注册表快照。mosdns 重启时会从这些快照恢复，所以 YAML 只需描述插件和启动参数。规则、上游请分别到「规则管理」「上游 DNS」页面配置。
     </NAlert>
 
     <div v-if="snapshot" class="config-status-grid">
@@ -228,6 +242,20 @@ onMounted(load)
       </NCard>
     </div>
 
+    <NCard size="small" title="运行时生效状态（动态数据，不写入 YAML）" class="config-runtime-card">
+      <div class="config-runtime-grid">
+        <div><span>DNS 规则快照</span><strong>v{{ runtimeStatus?.mosdns?.snapshot_version ?? '-' }}</strong><small class="mono">{{ runtimeStatus?.mosdns?.checksum ? runtimeStatus.mosdns.checksum.slice(0, 24) + '…' : '运行时不可用' }}</small></div>
+        <div><span>上游注册表</span><strong>v{{ runtimeRegistry?.version ?? '-' }}</strong><small>默认组：{{ runtimeRegistry?.default_group_id || '-' }}</small></div>
+        <div><span>优选 IP black_hole</span><strong>{{ Object.keys(runtimeApplied).length ? '已应用' : '未应用' }}</strong><small>{{ Object.entries(runtimeApplied).map(([kind, state]) => `${kind} #${state.run_id}`).join('、') || '暂无应用' }}</small></div>
+      </div>
+      <div class="inline-controls">
+        <NButton size="small" @click="go('/rules')">规则管理</NButton>
+        <NButton size="small" @click="go('/upstreams')">上游 DNS</NButton>
+        <NButton size="small" @click="go('/ip-pref')">网络加速</NButton>
+        <NButton size="small" @click="go('/geodata')">数据库更新</NButton>
+      </div>
+    </NCard>
+
     <template v-if="schema && !unavailable">
       <NAlert v-if="validationError" type="error" class="form-alert" :show-icon="true">{{ validationError }}</NAlert>
       <NAlert v-else-if="validation" type="success" class="form-alert" :show-icon="true">
@@ -236,7 +264,7 @@ onMounted(load)
       </NAlert>
 
       <div v-if="mode === 'yaml'" class="config-yaml-editor">
-        <NInput v-model:value="rawYAML" type="textarea" :autosize="{ minRows: 20, maxRows: 44 }" placeholder="mosdns config.yaml" class="mono" />
+        <NInput :value="rawYAML" type="textarea" :autosize="{ minRows: 20, maxRows: 44 }" placeholder="mosdns config.yaml" class="mono" @update:value="onRawInput" />
         <p v-if="yamlError" class="field-hint schema-error">{{ yamlError }}</p>
       </div>
 
@@ -253,7 +281,7 @@ onMounted(load)
         </NCard>
       </template>
 
-      <DnsSettingsPanel />
+      <div class="config-save-bar"><span v-if="dirty" class="muted">有未保存的全局配置修改</span><NButton :disabled="loading" @click="load">放弃修改</NButton><NButton type="primary" :loading="saving" :disabled="loading" @click="apply">保存全局配置并热重载</NButton></div>`r`n`r`n      <DnsSettingsPanel />
 
       <NCard size="small" title="配置版本历史（仅保留最近 10 条）" class="config-history">
         <div class="table-wrap">

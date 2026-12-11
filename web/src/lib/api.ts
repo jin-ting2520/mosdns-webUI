@@ -86,7 +86,7 @@ export interface IPPrefAppliedState { run_id: number; applied_at_ms: number }
 export interface GeodataCategory { code: string; count: number }
 export interface GeodataDatasetStatus { name: string; source_url: string; content_sha256: string; size_bytes: number; updated_at_ms: number; categories: GeodataCategory[]; error?: string }
 export interface GeodataSettings { enabled: boolean; update_hour: number; geoip_type: 'full' | 'lite'; github_proxy: string; geosite_url: string; geoip_url: string; refresh_ad_sources: boolean }
-export interface GeodataStatus { settings: GeodataSettings; datasets: Record<string, GeodataDatasetStatus>; updating: boolean; last_error?: string }
+export interface GeodataStatus { settings: GeodataSettings; datasets: Record<string, GeodataDatasetStatus>; updating: boolean; progress?: string; last_error?: string }
 export interface LocalSubscriptionInput { name?: string; codes: string[]; upstream_group_id: string; priority: number; expected_upstream_registry_version: number; refresh_interval_seconds?: number; enabled?: boolean }
 
 export const api = {

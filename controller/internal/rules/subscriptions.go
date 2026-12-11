@@ -169,6 +169,10 @@ func (s *Service) createSubscriptionWithPatterns(ctx context.Context, input Subs
 	if normalizedFormat(input.Format) == "dat" && input.Category != "route" {
 		return Subscription{}, Version{}, errors.New("V2Ray geosite.dat 仅支持路由规则订阅")
 	}
+	// Clients may omit the display name; derive one instead of failing validation.
+	if strings.TrimSpace(input.Name) == "" {
+		input.Name = fallbackSubscriptionName(input)
+	}
 	s.bindings.Lock()
 	defer s.bindings.Unlock()
 	s.mu.Lock()
@@ -226,6 +230,18 @@ func (s *Service) createSubscriptionWithPatterns(ctx context.Context, input Subs
 // CreateManagedSubscription creates a route subscription whose domains are
 // extracted from the controller-managed geosite.dat database. It is refreshed
 // automatically after the database is updated.
+func fallbackSubscriptionName(input SubscriptionInput) string {
+	name := strings.TrimSpace(input.SourceURL)
+	if name == "" {
+		name = "subscription-" + normalizedFormat(input.Format)
+	}
+	runes := []rune(name)
+	if len(runes) > 128 {
+		name = string(runes[:128])
+	}
+	return name
+}
+
 func (s *Service) CreateManagedSubscription(ctx context.Context, input SubscriptionInput, dataset string, patterns []string, adminID int64, requestID, ip string) (Subscription, Version, error) {
 	if dataset != "geosite" {
 		return Subscription{}, Version{}, errors.New("unsupported managed dataset")
@@ -310,7 +326,8 @@ func (s *Service) ManagedSubscriptions(ctx context.Context, dataset string) ([]S
 	return out, nil
 }
 
-func (s *Service) RefreshSubscription(ctx context.Context, id int64, adminID int64, requestID, ip string) (Subscription, *Version, error) {	item, err := s.subscription(ctx, id)
+func (s *Service) RefreshSubscription(ctx context.Context, id int64, adminID int64, requestID, ip string) (Subscription, *Version, error) {
+	item, err := s.subscription(ctx, id)
 	if err != nil {
 		return Subscription{}, nil, err
 	}
@@ -888,11 +905,11 @@ func (s *Service) downloadSubscription(ctx context.Context, sourceURL string) ([
 		return nil, "", errors.New("subscription source_url must be an HTTP(S) URL without credentials")
 	}
 	transport := &http.Transport{
-		DialContext:           s.safeSubscriptionDialContext,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
+		DialContext:            s.safeSubscriptionDialContext,
+		TLSHandshakeTimeout:    10 * time.Second,
+		ResponseHeaderTimeout:  10 * time.Second,
 		MaxResponseHeaderBytes: 64 << 10,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:      true,
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{

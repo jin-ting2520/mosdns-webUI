@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,8 @@ const (
 	defaultGeoIPURL   = "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat"
 	geoIPLiteURL      = "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip-only-cn-private.dat"
 )
+
+var errDatasetUnchanged = errors.New("dataset unchanged")
 
 type Settings struct {
 	Enabled          bool   `json:"enabled"`
@@ -67,6 +70,7 @@ type Status struct {
 	Settings  Settings                 `json:"settings"`
 	Datasets  map[string]DatasetStatus `json:"datasets"`
 	Updating  bool                     `json:"updating"`
+	Progress  string                   `json:"progress,omitempty"`
 	LastError string                   `json:"last_error,omitempty"`
 }
 
@@ -78,6 +82,7 @@ type Service struct {
 
 	mu       sync.Mutex
 	updating bool
+	progress string
 	lastErr  string
 }
 
@@ -161,26 +166,10 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	}
 	s.mu.Lock()
 	status.Updating = s.updating
+	status.Progress = s.progress
 	status.LastError = s.lastErr
 	s.mu.Unlock()
 	return status, rows.Err()
-}
-
-// StartUpdate runs an update in the background and returns immediately. The
-// caller should poll Status.Updating for completion.
-func (s *Service) StartUpdate(adminID int64) error {
-	s.mu.Lock()
-	if s.updating {
-		s.mu.Unlock()
-		return errors.New("数据库正在更新，请稍后再试")
-	}
-	s.mu.Unlock()
-	go func() {
-		if _, err := s.Update(context.Background(), adminID); err != nil {
-			s.logger.Warn("manual geodata update failed", "error", err)
-		}
-	}()
-	return nil
 }
 
 // Update downloads both databases, validates them and refreshes managed
@@ -193,61 +182,99 @@ func (s *Service) Update(ctx context.Context, adminID int64) (Status, error) {
 	}
 	s.updating = true
 	s.lastErr = ""
+	s.progress = "准备更新数据库"
 	s.mu.Unlock()
+	return s.runUpdate(ctx, adminID)
+}
+
+// StartUpdate marks an update as running, returns immediately and lets the UI
+// poll Status.Progress for progress.
+func (s *Service) StartUpdate(adminID int64) error {
+	s.mu.Lock()
+	if s.updating {
+		s.mu.Unlock()
+		return errors.New("数据库正在更新，请稍后再试")
+	}
+	s.updating = true
+	s.lastErr = ""
+	s.progress = "准备更新数据库"
+	s.mu.Unlock()
+	go func() {
+		if _, err := s.runUpdate(context.Background(), adminID); err != nil {
+			s.logger.Warn("manual geodata update failed", "error", err)
+		}
+	}()
+	return nil
+}
+
+type fetchResult struct {
+	name string
+	url  string
+	data []byte
+	err  error
+}
+
+func (s *Service) runUpdate(ctx context.Context, adminID int64) (Status, error) {
 	defer func() {
 		s.mu.Lock()
 		s.updating = false
+		s.progress = ""
 		s.mu.Unlock()
 	}()
 
 	settings, err := s.Settings(ctx)
 	if err != nil {
+		s.mu.Lock()
+		s.lastErr = err.Error()
+		s.mu.Unlock()
 		return Status{}, err
 	}
-	var errs []error
-	geoSiteURL := s.proxiedURL(settings, settings.GeoSiteURL)
-	geoSiteData, err := download(ctx, geoSiteURL)
-	if err == nil {
-		geoSiteCategories, parseErr := rules.ParseGeoSiteCategories(geoSiteData)
-		if parseErr != nil {
-			err = parseErr
-		} else {
-			categories := make([]Category, 0, len(geoSiteCategories))
-			for _, item := range geoSiteCategories {
-				categories = append(categories, Category{Code: item.Code, Count: item.Count})
-			}
-			if writeErr := s.storeDataset(ctx, datasetGeoSite, geoSiteURL, geoSiteData, categories); writeErr != nil {
-				err = writeErr
-			}
-		}
+
+	type datasetSpec struct {
+		name      string
+		label     string
+		primary   string
+		fallbacks []string
+		parse     func([]byte) ([]Category, error)
 	}
-	if err != nil {
-		s.recordDatasetError(ctx, datasetGeoSite, geoSiteURL, err)
-		errs = append(errs, fmt.Errorf("geosite: %w", err))
+	specs := []datasetSpec{
+		{name: datasetGeoSite, label: "GeoSet", primary: s.proxiedURL(settings, settings.GeoSiteURL), fallbacks: s.geoSiteFallbacks(settings), parse: parseGeoSiteCategories},
+		{name: datasetGeoIP, label: "GeoIP", primary: s.proxiedURL(settings, s.geoIPURL(settings)), fallbacks: s.geoIPFallbacks(settings), parse: parseGeoIPCategories},
 	}
 
-	geoIPURL := s.proxiedURL(settings, s.geoIPURL(settings))
-	geoIPData, err := download(ctx, geoIPURL)
-	if err == nil {
-		geoIPCategories, parseErr := rules.ParseGeoIPCategories(geoIPData)
-		if parseErr != nil {
-			err = parseErr
-		} else {
-			categories := make([]Category, 0, len(geoIPCategories))
-			for _, item := range geoIPCategories {
-				categories = append(categories, Category{Code: item.Code, Count: item.Count})
-			}
-			if writeErr := s.storeDataset(ctx, datasetGeoIP, geoIPURL, geoIPData, categories); writeErr != nil {
-				err = writeErr
-			}
+	var errs []error
+	for _, spec := range specs {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
 		}
-	}
-	if err != nil {
-		s.recordDatasetError(ctx, datasetGeoIP, geoIPURL, err)
-		errs = append(errs, fmt.Errorf("geoip: %w", err))
+		s.setProgress("正在下载 " + spec.label + " 数据库")
+		storedSize, fileExists := s.storedDataset(ctx, spec.name)
+		data, usedURL, err := s.fetchDataset(ctx, spec.label, spec.primary, spec.fallbacks, storedSize, fileExists)
+		if errors.Is(err, errDatasetUnchanged) {
+			s.setProgress(spec.label + " 数据库未变化，跳过下载")
+			continue
+		}
+		if err != nil {
+			s.recordDatasetError(ctx, spec.name, usedURL, err)
+			errs = append(errs, fmt.Errorf("%s: %w", spec.name, err))
+			continue
+		}
+		categories, err := spec.parse(data)
+		if err != nil {
+			s.recordDatasetError(ctx, spec.name, usedURL, err)
+			errs = append(errs, fmt.Errorf("%s: %w", spec.name, err))
+			continue
+		}
+		s.setProgress("正在保存 " + spec.label + " 数据库")
+		if err := s.storeDataset(ctx, spec.name, usedURL, data, categories); err != nil {
+			s.recordDatasetError(ctx, spec.name, usedURL, err)
+			errs = append(errs, fmt.Errorf("%s: %w", spec.name, err))
+		}
 	}
 
 	if len(errs) == 0 {
+		s.setProgress("数据库下载完成，正在刷新订阅")
 		if syncErr := s.syncManagedSubscriptions(ctx, adminID); syncErr != nil {
 			errs = append(errs, syncErr)
 		}
@@ -266,9 +293,202 @@ func (s *Service) Update(ctx context.Context, adminID int64) (Status, error) {
 		s.mu.Unlock()
 		return status, joined
 	}
+	s.setProgress("更新完成")
 	return status, nil
 }
 
+func parseGeoSiteCategories(data []byte) ([]Category, error) {
+	parsed, err := rules.ParseGeoSiteCategories(data)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Category, 0, len(parsed))
+	for _, item := range parsed {
+		out = append(out, Category{Code: item.Code, Count: item.Count})
+	}
+	return out, nil
+}
+
+func parseGeoIPCategories(data []byte) ([]Category, error) {
+	parsed, err := rules.ParseGeoIPCategories(data)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Category, 0, len(parsed))
+	for _, item := range parsed {
+		out = append(out, Category{Code: item.Code, Count: item.Count})
+	}
+	return out, nil
+}
+
+func (s *Service) setProgress(text string) {
+	s.mu.Lock()
+	s.progress = text
+	s.mu.Unlock()
+}
+
+func (s *Service) storedDataset(ctx context.Context, name string) (int64, bool) {
+	var size int64
+	if err := s.db.QueryRowContext(ctx, `SELECT size_bytes FROM managed_datasets WHERE name=?`, name).Scan(&size); err != nil {
+		return 0, false
+	}
+	if _, err := os.Stat(s.datasetPath(name)); err != nil {
+		return 0, false
+	}
+	return size, true
+}
+
+// fetchDataset tries the configured URL first, then a short list of CDN/GitHub
+// mirrors. Each attempt has its own timeout so one slow mirror cannot stall the
+// entire update.
+func (s *Service) fetchDataset(ctx context.Context, label, primary string, fallbacks []string, storedSize int64, fileExists bool) ([]byte, string, error) {
+	urls := uniqueURLs(append([]string{primary}, fallbacks...))
+	if len(urls) == 0 {
+		return nil, primary, errors.New("没有可用的下载地址")
+	}
+	var errs []string
+	s.setProgress("正在检测 " + label + " 下载镜像")
+	urls, sizes := s.rankMirrors(ctx, urls)
+	if fileExists && storedSize > 0 {
+		for _, rawURL := range urls {
+			if sizes[rawURL] == storedSize {
+				return nil, rawURL, errDatasetUnchanged
+			}
+		}
+	}
+	for index, rawURL := range urls {
+		if ctx.Err() != nil {
+			break
+		}
+		s.setProgress(fmt.Sprintf("正在下载 %s（%d/%d）", label, index+1, len(urls)))
+		attemptCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		data, err := download(attemptCtx, rawURL)
+		cancel()
+		if err == nil {
+			return data, rawURL, nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", rawURL, err))
+	}
+	return nil, primary, fmt.Errorf("全部下载地址失败：%s", strings.Join(errs, "；"))
+}
+
+// rankMirrors sends small ranged probes to the mirrors, orders them by response
+// latency and records the total file size from Content-Range/Content-Length.
+// A matching size lets an update skip an unchanged 11–16 MB download.
+func (s *Service) rankMirrors(ctx context.Context, urls []string) ([]string, map[string]int64) {
+	sizes := make(map[string]int64, len(urls))
+	if len(urls) <= 1 {
+		return urls, sizes
+	}
+	type probeResult struct {
+		url     string
+		latency time.Duration
+		size    int64
+		err     error
+	}
+	results := make(chan probeResult, len(urls))
+	for _, rawURL := range urls {
+		go func(rawURL string) {
+			started := time.Now()
+			size, err := probeMirror(ctx, rawURL)
+			results <- probeResult{url: rawURL, latency: time.Since(started), size: size, err: err}
+		}(rawURL)
+	}
+	type ranked struct {
+		url     string
+		latency time.Duration
+	}
+	successes := make([]ranked, 0, len(urls))
+	failures := make([]string, 0)
+	for i := 0; i < len(urls); i++ {
+		result := <-results
+		if result.err != nil {
+			failures = append(failures, result.url)
+			continue
+		}
+		sizes[result.url] = result.size
+		successes = append(successes, ranked{url: result.url, latency: result.latency})
+	}
+	sort.Slice(successes, func(i, j int) bool { return successes[i].latency < successes[j].latency })
+	ordered := make([]string, 0, len(urls))
+	for _, item := range successes {
+		ordered = append(ordered, item.url)
+	}
+	ordered = append(ordered, failures...)
+	return ordered, sizes
+}
+
+func probeMirror(ctx context.Context, rawURL string) (int64, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(probeCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	request.Header.Set("Range", "bytes=0-4095")
+	request.Header.Set("User-Agent", "mosdns-webui-geodata/1.0")
+	client := &http.Client{Timeout: 8 * time.Second, Transport: geodataTransport()}
+	defer client.Transport.(*http.Transport).CloseIdleConnections()
+	response, err := client.Do(request)
+	if err != nil {
+		return 0, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+		return 0, fmt.Errorf("HTTP %s", response.Status)
+	}
+	size := int64(0)
+	if contentRange := response.Header.Get("Content-Range"); contentRange != "" {
+		if index := strings.LastIndexByte(contentRange, '/'); index >= 0 {
+			size, _ = strconv.ParseInt(contentRange[index+1:], 10, 64)
+		}
+	}
+	if size == 0 {
+		size, _ = strconv.ParseInt(response.Header.Get("Content-Length"), 10, 64)
+	}
+	_, err = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	return size, err
+}
+
+func (s *Service) geoSiteFallbacks(settings Settings) []string {
+	return []string{
+		defaultGeoSiteURL,
+		"https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
+		s.proxiedURL(settings, "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat"),
+		s.proxiedURL(settings, "https://gh-proxy.com/https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geosite.dat"),
+	}
+}
+
+func (s *Service) geoIPFallbacks(settings Settings) []string {
+	lite := settings.GeoIPType == "lite"
+	jsURL := defaultGeoIPURL
+	fastlyURL := "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat"
+	rawURL := "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat"
+	proxyRaw := "https://gh-proxy.com/https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip.dat"
+	if lite {
+		jsURL = geoIPLiteURL
+		fastlyURL = "https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip-only-cn-private.dat"
+		rawURL = "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip-only-cn-private.dat"
+		proxyRaw = "https://gh-proxy.com/https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/geoip-only-cn-private.dat"
+	}
+	return []string{s.proxiedURL(settings, rawURL), fastlyURL, jsURL, s.proxiedURL(settings, proxyRaw)}
+}
+
+func uniqueURLs(urls []string) []string {
+	seen := make(map[string]struct{}, len(urls))
+	out := make([]string, 0, len(urls))
+	for _, rawURL := range urls {
+		if rawURL = strings.TrimSpace(rawURL); rawURL == "" {
+			continue
+		}
+		if _, exists := seen[rawURL]; exists {
+			continue
+		}
+		seen[rawURL] = struct{}{}
+		out = append(out, rawURL)
+	}
+	return out
+}
 func (s *Service) geoIPURL(settings Settings) string {
 	if strings.TrimSpace(settings.GeoIPURL) != "" {
 		return strings.TrimSpace(settings.GeoIPURL)
@@ -563,4 +783,43 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		_ = directory.Close()
 	}
 	return nil
+}
+
+func geodataTransport() *http.Transport {
+	return &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if port != "80" && port != "443" {
+				return nil, fmt.Errorf("port %s is not allowed", port)
+			}
+			addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			var lastErr error
+			for _, address := range addresses {
+				address = address.Unmap()
+				if !publicAddress(address) {
+					lastErr = fmt.Errorf("host %s resolves to a blocked address", host)
+					continue
+				}
+				dialer := &net.Dialer{Timeout: 15 * time.Second}
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(address.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			if lastErr == nil {
+				lastErr = errors.New("no usable address")
+			}
+			return nil, lastErr
+		},
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+	}
 }

@@ -308,7 +308,7 @@ go -C mosdns test -v ./tests/integration
 - 配置格式为 **mosdns v5**：官方顶层全局配置只有 `log`（level/file/production）、`api`（http）、`include` 和 `plugins` 四类。页面只显示前三类全局配置（字段同时显示中文说明和英文键名），插件参数由规则/上游/DNS 设置页面维护。
 - 原「系统设置」中的 DNS 解析、缓存、否定缓存、地址族策略、并发保护、监听端口和 53 重定向已全部移动到本页；系统设置只保留查询日志/数据库维护。
 - **可视化表单**：根据运行中 mosdns 的 `config_manager/schema` 自动渲染全局配置项；需要完整配置时使用「高级：完整 YAML」模式（会保留全部 `plugins`）。
-- **校验与热重载**：应用前先由 mosdns 构建临时插件图校验，成功后原子写配置文件并热重载；reload 失败会自动回滚配置文件。DNS 监听不中断，旧插件图会在在途查询结束后关闭。
+- **校验与热重载**：应用前先由 mosdns 构建临时插件图校验，成功后原子写配置文件并热重载；reload 失败会自动回滚配置文件。DNS 监听不中断，旧插件图会在在途查询结束后关闭。`log.file`/`log.level` 会写入 YAML，但日志输出属于启动配置，需要重启 mosdns 才会切换；文件建议使用 `/var/lib/mosdns/mosdns.log`（mosdns 服务有写权限）或留空由 journald 收集。`/var/log` 不在服务可写范围内。\n- **YAML 与运行时数据**：这里的 YAML 是启动/引导配置。规则和上游组由 WebUI 通过动态插件 API 热更新，并持久化到 `/var/lib/mosdns/dynamic-rules.json` 和上游注册表快照；mosdns 重启时从这些快照恢复，因此规则/上游变更<strong>不会</strong>写回 YAML。配置页底部提供「运行时生效状态」卡片，可查看规则快照版本、上游注册表版本和优选 IP black_hole 应用状态。
 - **监听变更需重启**：`udp_server`/`tcp_server`/`http_server`/`quic_server` 或 include 的监听地址变化会返回 409 `SERVER_RESTART_REQUIRED`，需重启 mosdns 进程；页面提供「重启 mosdns」按钮（systemd 安装会配置 polkit 规则允许 controller 用户重启 mosdns.service）。
 - **版本历史**：每次应用保存配置版本（sha256/操作人/时间），支持一键回滚并热重载。controller 首次连接时会自动把运行中的配置登记为基线版本。
 - **权限**：二进制安装在 `/etc/mosdns-manager/mosdns`（目录 `0770 root:mosdns-manager`、配置 `0660`），mosdns 服务需要对配置文件有写权限；Compose 使用 `mosdns-config` 可写卷。
@@ -330,7 +330,7 @@ go -C mosdns test -v ./tests/integration
   - GeoIP 类型：全量（所有国家 + 私有 IP）或轻量（中国大陆 + 私有 IP）；
   - GitHub 代理：无法直连 GitHub 时填写代理前缀；
   - 可自定义 GeoSet/GeoIP 下载地址，默认使用 jsDelivr CDN，避免 GitHub raw 在部分网络下超时。
-- 更新后自动刷新受管理的 GeoSet 路由订阅，并刷新文本域名订阅链接（黑/白名单和路由文本源）。
+- 更新后自动刷新受管理的 GeoSet 路由订阅，并刷新文本域名订阅链接（黑/白名单和路由文本源）。\n- 下载前会探测镜像并比较文件大小：数据库未变化时直接跳过下载（通常几秒完成）；镜像较慢或超时会自动切换备用地址，页面实时显示「检测镜像/下载/保存/刷新订阅」进度。
 - 下载使用 SSRF 防护（仅公网地址、限制 80/443、限制响应大小），文件保存到 controller 数据目录的 `datasets/`。
 
 ### 上游 DNS 管线复用（enable_pipeline）

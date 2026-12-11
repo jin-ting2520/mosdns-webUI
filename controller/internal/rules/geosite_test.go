@@ -212,3 +212,16 @@ func TestParseGeoIPCategories(t *testing.T) {
 		t.Fatal("geosite data was accepted as geoip")
 	}
 }
+
+func TestFallbackSubscriptionName(t *testing.T) {
+	if got := fallbackSubscriptionName(SubscriptionInput{SourceURL: "https://example.com/list.txt"}); got != "https://example.com/list.txt" {
+		t.Fatalf("url name = %q", got)
+	}
+	if got := fallbackSubscriptionName(SubscriptionInput{Format: "dat"}); got != "subscription-dat" {
+		t.Fatalf("dat name = %q", got)
+	}
+	long := "https://example.com/" + strings.Repeat("a", 200)
+	if got := fallbackSubscriptionName(SubscriptionInput{SourceURL: long}); len([]rune(got)) != 128 {
+		t.Fatalf("long name length = %d", len([]rune(got)))
+	}
+}

@@ -19,7 +19,12 @@ install -d -o mosdns -g mosdns-manager -m 0750 /var/lib/mosdns
 install -d -o mosdns-controller -g mosdns-manager -m 0750 /var/lib/mosdns-controller
 install -m 0755 "${package_dir}/bin/mosdns" /usr/local/bin/mosdns
 install -m 0755 "${package_dir}/bin/controller" /usr/local/bin/controller
-install -o root -g mosdns-manager -m 0660 "${package_dir}/etc/mosdns/config.yaml" /etc/mosdns-manager/mosdns/config.yaml
+# 保留已有 mosdns 配置（监听端口、规则、IP 优选 black_hole 等由 WebUI 管理）；仅首次安装写入模板，升级时写 .new 供人工参考。
+if [[ ! -f /etc/mosdns-manager/mosdns/config.yaml ]]; then
+  install -o root -g mosdns-manager -m 0660 "${package_dir}/etc/mosdns/config.yaml" /etc/mosdns-manager/mosdns/config.yaml
+else
+  install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/mosdns/config.yaml" /etc/mosdns-manager/mosdns/config.yaml.new
+fi
 install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/controller/config.yaml" /etc/mosdns-manager/controller.yaml
 install -m 0644 "${package_dir}/systemd/mosdns.service" /etc/systemd/system/mosdns.service
 install -m 0644 "${package_dir}/systemd/mosdns-controller.service" /etc/systemd/system/mosdns-controller.service

@@ -22,6 +22,8 @@ curl -fsS http://127.0.0.1:8080/health/ready
 
 安装包包含两个二进制、生产配置、systemd 服务文件和安装脚本，不包含 token、SQLite 数据、缓存或规则快照。初始配置预置 `default_dns`（阿里 DoH）、`domestic_dns`（阿里/DNSPod DoH + UDP 备用）和 `oversea_dns`（Cloudflare/Google DoH 竞速）三个上游组。首次启动后可在 WebUI 管理默认组、创建其他上游组并切换默认组；也可在启动前编辑 `/etc/mosdns-manager/mosdns/config.yaml`。
 
+WebUI「系统设置」可修改 mosdns 监听端口，并可开启 53→自定义端口的 nftables 重定向（适用于 53 被 Clash/systemd-resolved 占用的情况）。重定向需要主机安装 `nftables`；`mosdns-controller.service` 已授予 `CAP_NET_ADMIN`。修改监听端口后需要执行 `systemctl restart mosdns` 生效。
+
 安装程序不会覆盖已有 token，但会覆盖二进制、配置、规则和 systemd 文件。升级前应备份 `/etc/mosdns-manager`、`/var/lib/mosdns` 和 `/var/lib/mosdns-controller`。需要自行构建部署包时，可执行 `make binary-package`；生成文件位于 `deploy/binary/mosdns-manager-<os>-<arch>.tar.gz`。
 
 管理员无法登录时，按[运维手册的重置密码流程](../../docs/operations.md#重置管理员密码)执行 `controller reset-password`。该命令从标准输入读取新密码，并会撤销该管理员已有的所有 Session。

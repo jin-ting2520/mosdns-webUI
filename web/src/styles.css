@@ -105,3 +105,4 @@ body {
 .config-global-description { margin-bottom: 12px; }
 .config-global-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px 22px; align-items: start; }
 .config-global-grid .schema-field:has(textarea) { grid-column: 1 / -1; }
+.config-global-grid .schema-field:has(.schema-array) { grid-column: 1 / -1; }

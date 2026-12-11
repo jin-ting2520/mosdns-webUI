@@ -13,8 +13,9 @@
 - WebUI 提供 mosdns 全参数可视化编辑器（schema 自动渲染插件参数 + YAML 高级模式）、校验、应用、配置版本历史/回滚。
 - 订阅源支持普通文本域名列表和 V2Ray geosite `.dat`（按分类代码筛选，如 `cn`、`geolocation-!cn`）。
 - 内置优化默认配置：国内优先 DoH 默认上游、国内/国外分流上游组、bootstrap DNS、并发/超时保护与否定缓存。
-- Cloudflare 优选 IP：官方 IP 段抽样 TCP 测速 + 下载带宽测速，可展示/导出/发布为 answer 规则。
-- GitHub hosts 优化：DoH 解析 + TCP/TLS 证书校验测速，可导出 hosts 或发布为 answer 规则，支持定时刷新与自定义 hosts 数据源。
+- Cloudflare 优选 IP：官方 IP 段抽样 TCP 测速 + 下载带宽测速，可展示/导出，或通过 `ip_set` + `black_hole` 把匹配响应改写为优选 IP。
+- GitHub hosts 优化：DoH 解析 + TCP/TLS 证书校验测速，可导出 hosts，或通过 `black_hole` 按域名改写响应 IP，支持定时刷新与自定义 hosts 数据源。
+- 规则版本历史自动只保留最近 10 条；路由订阅优先级即生成配置中的执行顺序。
 - 管理员 session、CSRF 防护、内部 Bearer Token 和非 root 容器部署。
 
 
@@ -304,7 +305,8 @@ go -C mosdns test -v ./tests/integration
 
 ### mosdns 配置中心（WebUI「mosdns 配置」）
 
-- **可视化表单**：根据运行中 mosdns 的 `config_manager/schema` 自动渲染顶层配置和全部插件参数（字符串/数字/布尔/枚举/数组/嵌套结构），复杂参数可切换到 YAML 高级模式。
+- 配置格式为 **mosdns v5**：顶层 `log` / `api` / `include` / `plugins`，server 插件为 `udp_server`/`tcp_server` 等。页面只保留常用全局配置（日志、内部 API、include），字段同时显示中文说明和英文键名；插件参数请到「规则管理」「上游 DNS」「系统设置」维护，避免重复配置。
+- **可视化表单**：根据运行中 mosdns 的 `config_manager/schema` 自动渲染全局配置项；需要完整配置时使用「高级：完整 YAML」模式（会保留全部 `plugins`）。
 - **校验与热重载**：应用前先由 mosdns 构建临时插件图校验，成功后原子写配置文件并热重载；reload 失败会自动回滚配置文件。DNS 监听不中断，旧插件图会在在途查询结束后关闭。
 - **监听变更需重启**：`udp_server`/`tcp_server`/`http_server`/`quic_server` 或 include 的监听地址变化会返回 409 `SERVER_RESTART_REQUIRED`，需重启 mosdns 进程。
 - **版本历史**：每次应用保存配置版本（sha256/操作人/时间），支持一键回滚并热重载。controller 首次连接时会自动把运行中的配置登记为基线版本。
@@ -313,16 +315,26 @@ go -C mosdns test -v ./tests/integration
 ### 订阅源与 `.dat` 支持
 
 - 文本订阅：每行一个域名（支持 `#` 注释），上传 `.txt` 或填写 HTTP(S) URL。
-- V2Ray geosite `.dat`：上传 `.dat` 或填写 `.dat` URL，并填写分类代码（可多个，用逗号/空格分隔）。`Domain` 类型按后缀域名导入，`Full` 类型近似为后缀匹配；`Plain`/`Regex` 条目无法映射到 mosdns 域名集合，会被跳过。
+- V2Ray geosite `.dat`：上传 `.dat` 或填写 `.dat` URL；分类代码可从常用列表（`cn`、`geolocation-!cn`、`category-ads-all`、`google`、`github` 等）多选，也可手动输入列表外的代码。`Domain` 类型按后缀域名导入，`Full` 类型近似为后缀匹配；`Plain`/`Regex` 条目无法映射到 mosdns 域名集合，会被跳过。
 - `GeoIP.dat`（IP CIDR 类）暂不支持作为域名订阅源。
+- 规则版本只保留最近 10 条（active + 9 条历史），更早版本及其规则明细会自动清理。
 
 ### 优选 IP（WebUI「网络加速」）
 
 - **Cloudflare**：抓取 Cloudflare 官方 `ips-v4`/`ips-v6` 段并随机抽样，TCP 连接测延迟/丢包，按延迟排序后对候选做固定 IP + SNI 的下载带宽测速，输出低延迟高带宽 IP。
 - **GitHub hosts**：通过可配置 DoH 端点解析 GitHub 域名（A/AAAA），可选自定义 hosts 数据源；对每个候选 IP 做 TCP 测速和 **TLS 证书校验**（SNI=域名），每个域名选择最快 IP。
-- 结果可分页查看、导出 CSV/hosts/JSON，或发布为 `answer` 静态解析规则（来源标记 `ip-pref:cloudflare`/`ip-pref:github`，重新发布时自动替换旧规则；手工规则始终优先，冲突域名会跳过并提示）。
+- 结果可查看、导出 CSV/hosts/JSON。点击「应用 black_hole 规则」后，controller 会把优选结果写入 mosdns 配置并热重载：
+  - Cloudflare：生成 `ip_pref_cf_set`（`ip_set`，Cloudflare 官方网段）+ `ip_pref_blackhole` 序列，响应 IP 命中 Cloudflare 网段时改写为优选 IP；
+  - GitHub：按 `qname full:<域名>` 匹配，命中后改写为对应域名的优选 IP；
+  - 生成的插件块位于 `forward_routes` 中 `dynamic_upstreams` 之后、`accept` 之前，因此只改写真响应，不改变路由；可随时「清除已应用」恢复。
 - 支持按类型配置自动刷新间隔、并发数、超时、延迟阈值、TopN、TTL 和优先级。所有外部数据源 URL 均通过 SSRF 防护（仅公网 IP/端口 80/443，限制重定向）。
 - 不内置或复制 CloudflareSpeedTest（GPL-3.0）代码/数据，也不内置 GitHub520 内容（仓库无 license）；仅实现独立算法并允许用户填写数据源地址。
+
+### 系统设置：监听端口与 53 重定向
+
+- 「系统设置」新增 mosdns 监听端口（UDP/TCP 共用）与「53 端口重定向」开关。
+- 修改监听端口会通过 `config_manager` 的 write-only 接口写入配置，但**需要重启 mosdns 服务**才能生效（监听变更不支持热重载）。
+- 当 53 被 Clash/systemd-resolved 占用时，可开启重定向：controller 通过主机 `nftables` 创建 `mosdns_redirect` 表，把 53/UDP+TCP 重定向到配置的 mosdns 端口。二进制安装的 systemd 单元已授予 `CAP_NET_ADMIN` 并需要主机安装 `nftables`；关闭开关会删除该表。
 
 ### 优化默认 mosdns 配置
 

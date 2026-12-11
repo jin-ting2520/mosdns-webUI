@@ -26,6 +26,9 @@
 - `controller/internal/ippref`：Cloudflare/GitHub 优选 IP（迁移 v5 的 `ip_pref_runs`/`ip_pref_results`）。测速任务异步执行、进度写入内存并落库；导出 CSV/hosts/JSON；应用时调用 `rules.Service.ReplaceSourceRules`，一次性替换同来源生成的 answer 规则并发布单个版本。
 - `controller/internal/rules/geosite.go`：极简 protobuf wire 解码器解析 geosite `.dat`（GeoSiteList → GeoSite → Domain），避免引入 v2ray 重型依赖；仅支持可映射为后缀域名的条目。
 - 迁移版本：v2 规则/查询 schema，v3 配置版本表，v4 订阅 `format/dat_code`，v5 优选 IP 表。`Store.Migrate` 支持 v1→v5 逐级迁移，并在启动时校验基线表/列。
+- `controller/internal/netredirect`：可选的 53 端口 nftables 重定向管理（独立 `mosdns_redirect` 表），由系统设置开关控制；需要 `CAP_NET_ADMIN` 和主机 `nft`。
+- 优选 IP 应用（`ippref`）：通过 `yaml.Node` 在现有 mosdns 配置中注入/替换 `ip_set` + `ip_pref_blackhole` 插件块，并确保 `forward_routes` 在 `dynamic_upstreams` 之后、`accept` 之前调用 hook；生成块必须放在 `forward_routes` 定义之前，否则 sequence 初始化时无法解析插件引用。应用走 controller 的配置版本/热重载链路，清除时写回空序列。
+- 监听端口变更：`config_manager` 新增 write-only `/write`（只写文件不热重载），controller 用它写入新的 `udp_server`/`tcp_server` 监听端口并提示重启；热重载链路继续拒绝监听变更。
 - 外部数据抓取（订阅、Cloudflare IP 段、GitHub DoH/hosts）统一限制为公网地址且仅允许 80/443 端口，防 SSRF；用户可配置的 URL 不会访问回环/私网/云元数据地址。
 
 ## 构建与测试

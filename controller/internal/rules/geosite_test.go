@@ -163,3 +163,14 @@ func TestCreateUploadDATSubscription(t *testing.T) {
 		t.Fatal("DAT subscription without dat_code was accepted")
 	}
 }
+
+func TestParseDATRejectsGeoIPFile(t *testing.T) {
+	cidr := pbBytesField(1, []byte{1, 2, 3, 0})
+	cidr = append(cidr, pbVarintField(2, 24)...)
+	entry := pbBytesField(1, []byte("cn"))
+	entry = append(entry, pbBytesField(2, cidr)...)
+	data := pbBytesField(1, entry)
+	if _, err := parseGeoSiteDAT(data, []string{"cn"}); err == nil || !strings.Contains(err.Error(), "geoip.dat") {
+		t.Fatalf("geoip.dat error = %v", err)
+	}
+}

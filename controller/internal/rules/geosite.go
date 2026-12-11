@@ -29,9 +29,130 @@ type geositeDomain struct {
 	value string
 }
 
+type datKind int
+
+const (
+	datKindUnknown datKind = iota
+	datKindGeoSite
+	datKindGeoIP
+)
+
+// detectDATKind distinguishes geosite.dat (domain lists) from geoip.dat (CIDR
+// lists). Both are protobuf files with a country_code + repeated nested entries;
+// GeoSite.Domain starts with a varint type (wire 0), while GeoIP.CIDR starts with
+// raw IP bytes (wire 2).
+func detectDATKind(data []byte) datKind {
+	pos := 0
+	for pos < len(data) {
+		field, wire, next, err := readPBKey(data, pos)
+		if err != nil {
+			return datKindUnknown
+		}
+		pos = next
+		switch wire {
+		case 0:
+			_, pos, err = readPBVarint(data, pos)
+		case 1:
+			pos += 8
+		case 2:
+			var payload []byte
+			payload, pos, err = readPBBytes(data, pos)
+			if err == nil && field == 1 {
+				if kind := detectDATEntryKind(payload); kind != datKindUnknown {
+					return kind
+				}
+			}
+		case 5:
+			pos += 4
+		default:
+			return datKindUnknown
+		}
+		if err != nil || pos > len(data) {
+			return datKindUnknown
+		}
+	}
+	return datKindUnknown
+}
+
+func detectDATEntryKind(data []byte) datKind {
+	pos := 0
+	for pos < len(data) {
+		field, wire, next, err := readPBKey(data, pos)
+		if err != nil {
+			return datKindUnknown
+		}
+		pos = next
+		switch wire {
+		case 0:
+			_, pos, err = readPBVarint(data, pos)
+		case 1:
+			pos += 8
+		case 2:
+			var payload []byte
+			payload, pos, err = readPBBytes(data, pos)
+			if err == nil && field == 2 {
+				if kind := detectDATDomainKind(payload); kind != datKindUnknown {
+					return kind
+				}
+			}
+		case 5:
+			pos += 4
+		default:
+			return datKindUnknown
+		}
+		if err != nil || pos > len(data) {
+			return datKindUnknown
+		}
+	}
+	return datKindUnknown
+}
+
+func detectDATDomainKind(data []byte) datKind {
+	pos := 0
+	for pos < len(data) {
+		field, wire, next, err := readPBKey(data, pos)
+		if err != nil {
+			return datKindUnknown
+		}
+		pos = next
+		if field == 1 {
+			switch wire {
+			case 0:
+				return datKindGeoSite
+			case 2:
+				return datKindGeoIP
+			default:
+				return datKindUnknown
+			}
+		}
+		switch wire {
+		case 0:
+			_, pos, err = readPBVarint(data, pos)
+		case 1:
+			pos += 8
+		case 2:
+			_, pos, err = readPBBytes(data, pos)
+		case 5:
+			pos += 4
+		default:
+			return datKindUnknown
+		}
+		if err != nil || pos > len(data) {
+			return datKindUnknown
+		}
+	}
+	return datKindUnknown
+}
+
 func parseGeoSiteDAT(body []byte, codes []string) ([]string, error) {
 	if len(body) == 0 || len(body) > maxSubscriptionSize {
 		return nil, errors.New("subscription file must contain 1..20971520 bytes")
+	}
+	switch detectDATKind(body) {
+	case datKindGeoIP:
+		return nil, errors.New("检测到 geoip.dat（IP 段列表）。订阅源只支持 geosite.dat 域名列表；geoip.dat 用于 IP 分流/ipset，不能作为域名订阅。")
+	case datKindUnknown:
+		return nil, errors.New("无法识别的 .dat 文件，请确认上传的是 v2ray geosite.dat（域名列表），而不是 geoip.dat（IP 段）")
 	}
 	wanted := make(map[string]struct{}, len(codes))
 	for _, code := range codes {

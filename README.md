@@ -319,7 +319,7 @@ go -C mosdns test -v ./tests/integration
 - V2Ray geosite `.dat`：上传 `.dat` 或从常用下载地址下拉框选择（Loyalsoldier / v2fly dlc.dat 等），也可自定义 URL；分类代码可从常用列表多选，或手动输入列表外的代码。
 - 黑名单/广告过滤：订阅地址提供常用广告过滤源下拉（anti-ad、StevenBlack hosts、AdGuard DNS filter 等），支持多选/自定义输入，一次可添加多个来源。
 - `Domain` 类型按后缀域名导入，`Full` 类型近似为后缀匹配；`Plain`/`Regex` 条目无法映射到 mosdns 域名集合，会被跳过。
-- `GeoIP.dat`（IP CIDR 类）暂不支持作为域名订阅源。
+- **不需要 `geoip.dat`**：当前规则/订阅均按域名（qname）匹配，`geosite.dat` 即可满足域名分流和广告过滤。`geoip.dat` 是 IP/CIDR 列表，只用于 IP 分流、透明代理的 nftset/ipset 等场景；本项目的订阅源不会解析 `geoip.dat`，上传时会明确提示。若需要基于解析结果 IP 的路由/ipset，可另行扩展 IP 规则功能。
 - 规则版本只保留最近 10 条（active + 9 条历史），更早版本及其规则明细会自动清理。
 - **路由执行顺序**：路由规则与路由订阅源共用同一「执行顺序」，数值越小越先执行且必须唯一；未命中任何路由规则/订阅源的域名使用默认上游组。
 

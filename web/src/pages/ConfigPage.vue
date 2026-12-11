@@ -56,6 +56,7 @@ const dirty = ref(false)
 const runtimeStatus = ref<SystemStatus | null>(null)
 const runtimeRegistry = ref<{ version: number; default_group_id: string } | null>(null)
 const runtimeApplied = ref<Record<string, { run_id: number; applied_at_ms: number }>>({})
+const runtimeErrors = ref<Record<string, string>>({})
 
 const topFields = computed(() => schema.value?.top_level ?? [])
 
@@ -115,6 +116,24 @@ function switchMode(next: 'form' | 'yaml') {
   mode.value = next
 }
 
+async function loadRuntime() {
+  const [statusResult, registryResult, appliedResult] = await Promise.allSettled([
+    api.systemStatus(),
+    api.upstreamGroups(),
+    api.ipPrefApplied(),
+  ])
+  runtimeStatus.value = statusResult.status === 'fulfilled' ? statusResult.value : null
+  runtimeRegistry.value = registryResult.status === 'fulfilled'
+    ? { version: registryResult.value.version, default_group_id: registryResult.value.default_group_id }
+    : null
+  runtimeApplied.value = appliedResult.status === 'fulfilled' ? (appliedResult.value ?? {}) : {}
+  runtimeErrors.value = {
+    status: statusResult.status === 'rejected' ? (statusResult.reason instanceof Error ? statusResult.reason.message : '运行时不可用') : '',
+    registry: registryResult.status === 'rejected' ? (registryResult.reason instanceof Error ? registryResult.reason.message : '上游注册表不可用') : '',
+    applied: appliedResult.status === 'rejected' ? (appliedResult.reason instanceof Error ? appliedResult.reason.message : '应用状态不可用') : '',
+  }
+}
+
 async function load() {
   loading.value = true
   unavailable.value = ''
@@ -125,6 +144,7 @@ async function load() {
     versions.value = nextVersions.items
     rawYAML.value = nextSnapshot.current.content
     parseIntoForm(nextSnapshot.current.content)
+    dirty.value = false
   } catch (error) {
     const apiError = error as ApiError
     if (apiError.code === 'CONFIG_MANAGER_UNAVAILABLE') unavailable.value = apiError.message
@@ -132,6 +152,7 @@ async function load() {
   } finally {
     loading.value = false
   }
+  await loadRuntime()
 }
 
 async function validate() {
@@ -244,10 +265,11 @@ onMounted(load)
 
     <NCard size="small" title="运行时生效状态（动态数据，不写入 YAML）" class="config-runtime-card">
       <div class="config-runtime-grid">
-        <div><span>DNS 规则快照</span><strong>v{{ runtimeStatus?.mosdns?.snapshot_version ?? '-' }}</strong><small class="mono">{{ runtimeStatus?.mosdns?.checksum ? runtimeStatus.mosdns.checksum.slice(0, 24) + '…' : '运行时不可用' }}</small></div>
-        <div><span>上游注册表</span><strong>v{{ runtimeRegistry?.version ?? '-' }}</strong><small>默认组：{{ runtimeRegistry?.default_group_id || '-' }}</small></div>
-        <div><span>优选 IP black_hole</span><strong>{{ Object.keys(runtimeApplied).length ? '已应用' : '未应用' }}</strong><small>{{ Object.entries(runtimeApplied).map(([kind, state]) => `${kind} #${state.run_id}`).join('、') || '暂无应用' }}</small></div>
+        <div><span>DNS 规则快照</span><strong>v{{ runtimeStatus?.mosdns?.snapshot_version ?? '-' }}</strong><small class="mono">{{ runtimeStatus?.mosdns?.checksum ? runtimeStatus.mosdns.checksum.slice(0, 24) + '…' : (runtimeErrors.status || '运行时不可用') }}</small></div>
+        <div><span>上游注册表</span><strong>v{{ runtimeRegistry?.version ?? '-' }}</strong><small>默认组：{{ runtimeRegistry?.default_group_id || runtimeErrors.registry || '-' }}</small></div>
+        <div><span>优选 IP black_hole</span><strong>{{ Object.keys(runtimeApplied).length ? '已应用' : '未应用' }}</strong><small>{{ Object.entries(runtimeApplied).map(([kind, state]) => `${kind} #${state.run_id}`).join('、') || runtimeErrors.applied || '暂无应用' }}</small></div>
       </div>
+      <NAlert v-if="Object.values(runtimeErrors).some(Boolean)" type="warning" :show-icon="false" class="form-alert">部分运行时数据获取失败：{{ Object.values(runtimeErrors).filter(Boolean).join('；') }}</NAlert>
       <div class="inline-controls">
         <NButton size="small" @click="go('/rules')">规则管理</NButton>
         <NButton size="small" @click="go('/upstreams')">上游 DNS</NButton>
@@ -281,7 +303,9 @@ onMounted(load)
         </NCard>
       </template>
 
-      <div class="config-save-bar"><span v-if="dirty" class="muted">有未保存的全局配置修改</span><NButton :disabled="loading" @click="load">放弃修改</NButton><NButton type="primary" :loading="saving" :disabled="loading" @click="apply">保存全局配置并热重载</NButton></div>`r`n`r`n      <DnsSettingsPanel />
+      <div class="config-save-bar"><span v-if="dirty" class="muted">有未保存的全局配置修改</span><NButton :disabled="loading" @click="load">放弃修改</NButton><NButton type="primary" :loading="saving" :disabled="loading" @click="apply">保存全局配置并热重载</NButton></div>
+
+      <DnsSettingsPanel />
 
       <NCard size="small" title="配置版本历史（仅保留最近 10 条）" class="config-history">
         <div class="table-wrap">

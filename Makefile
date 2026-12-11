@@ -18,9 +18,14 @@ BINARY_ARCHIVE := $(BINARY_DEPLOY_DIR)/mosdns-manager-$(BINARY_GOOS)-$(BINARY_GO
 MOSDNS_LDFLAGS = -s -w -X 'main.projectVersion=$(PROJECT_VERSION)' -X 'main.gitCommit=$(MOSDNS_GIT_COMMIT)' -X 'main.mosdnsBase=$(MOSDNS_BASE)' -X 'main.buildTime=$(BUILD_TIME)' -X 'github.com/IrineSistiana/mosdns/v5/plugin/executable/dynamic_rule_engine.Version=$(PROJECT_VERSION)' -X 'github.com/IrineSistiana/mosdns/v5/plugin/executable/query_audit.Version=$(PROJECT_VERSION)'
 CONTROLLER_LDFLAGS = -s -w -X 'github.com/managed-dns/controller/internal/version.ProjectVersion=$(PROJECT_VERSION)' -X 'github.com/managed-dns/controller/internal/version.GitCommit=$(GIT_COMMIT)' -X 'github.com/managed-dns/controller/internal/version.MosdnsBase=$(MOSDNS_BASE)' -X 'github.com/managed-dns/controller/internal/version.BuildTime=$(BUILD_TIME)'
 
-.PHONY: build test race lint web-build web-embed configs compose-up compose-down local-init local-mosdns local-controller local-up local-create-admin local-clean binary-package binary-copy binary-clean print-mosdns-commit
+.PHONY: build build-go test race lint web-build web-embed configs compose-up compose-down local-init local-mosdns local-controller local-up local-create-admin local-clean binary-package binary-package-no-web binary-copy binary-clean print-mosdns-commit
 
 build: web-embed
+	go -C mosdns build ./...
+	go -C controller build ./...
+
+# 不重建 WebUI 的快速编译检查；要求 controller/internal/web/static 已是最新 dist。
+build-go:
 	go -C mosdns build ./...
 	go -C controller build ./...
 
@@ -107,7 +112,10 @@ local-clean:
 	rm -rf $(LOCAL_DIR)
 
 # 生成可传输的原生部署目录；包含二进制、配置、规则、systemd 单元和安装脚本。
-binary-package: web-embed
+binary-package: web-embed binary-package-no-web
+
+# 跳过 WebUI 构建的打包路径：用于已把 web/dist 同步到 go:embed 目录的 CI/离线构建。
+binary-package-no-web:
 	rm -rf $(BINARY_PACKAGE_DIR) $(BINARY_DEPLOY_DIR)/mosdns-manager-*.tar.gz
 	install -d $(BINARY_PACKAGE_DIR)/bin $(BINARY_PACKAGE_DIR)/etc/mosdns/rules $(BINARY_PACKAGE_DIR)/etc/controller $(BINARY_PACKAGE_DIR)/systemd
 	CGO_ENABLED=0 GOOS=$(BINARY_GOOS) GOARCH=$(BINARY_GOARCH) go -C mosdns build -trimpath -ldflags "$(MOSDNS_LDFLAGS)" -o ../$(BINARY_PACKAGE_DIR)/bin/mosdns .

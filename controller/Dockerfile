@@ -1,12 +1,15 @@
 FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /web
+ARG NPM_REGISTRY=
 COPY web/package.json web/package-lock.json ./
-RUN npm ci
+RUN if [ -n "$NPM_REGISTRY" ]; then npm config set registry "$NPM_REGISTRY"; fi && npm ci
 COPY web/ .
 RUN npm run build
 
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 WORKDIR /src/controller
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 COPY controller/go.mod controller/go.sum ./
 RUN go mod download
 COPY controller/ .

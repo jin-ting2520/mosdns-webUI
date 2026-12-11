@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const baselineVersion = 6
+const baselineVersion = 7
 
 var ErrLegacySchema = errors.New("existing controller database uses an unsupported schema; a new empty database is required")
 
@@ -38,6 +38,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if err := s.migrateV5ToV6(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV6ToV7(ctx); err != nil {
+				return err
+			}
 		case 2:
 			if err := s.migrateV2ToV3(ctx); err != nil {
 				return err
@@ -51,6 +54,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if err := s.migrateV5ToV6(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV6ToV7(ctx); err != nil {
+				return err
+			}
 		case 3:
 			if err := s.migrateV3ToV4(ctx); err != nil {
 				return err
@@ -61,6 +67,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if err := s.migrateV5ToV6(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV6ToV7(ctx); err != nil {
+				return err
+			}
 		case 4:
 			if err := s.migrateV4ToV5(ctx); err != nil {
 				return err
@@ -68,8 +77,18 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if err := s.migrateV5ToV6(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV6ToV7(ctx); err != nil {
+				return err
+			}
 		case 5:
 			if err := s.migrateV5ToV6(ctx); err != nil {
+				return err
+			}
+			if err := s.migrateV6ToV7(ctx); err != nil {
+				return err
+			}
+		case 6:
+			if err := s.migrateV6ToV7(ctx); err != nil {
 				return err
 			}
 		case baselineVersion:
@@ -225,7 +244,7 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 }
 
 var baselineSchema = []string{
-	`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)`,	`CREATE TABLE admins (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)), created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)`,
+	`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)`, `CREATE TABLE admins (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)), created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)`,
 	`CREATE TABLE sessions (token_hash BLOB PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE, csrf_hash BLOB NOT NULL, client_ip TEXT, user_agent TEXT, created_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL)`,
 	`CREATE INDEX idx_sessions_admin ON sessions(admin_id)`,
 	`CREATE INDEX idx_sessions_expires ON sessions(expires_at_ms)`,
@@ -331,8 +350,60 @@ func (s *Store) migrateV5ToV6(ctx context.Context) error {
 			return fmt.Errorf("migrate controller schema v5 to v6: %w", err)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=5`, baselineVersion); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=5`, 6); err != nil {
 		return fmt.Errorf("migrate controller schema v5 to v6: %w", err)
+	}
+	return tx.Commit()
+}
+
+// migrateV6ToV7 normalizes IPv4-mapped IPv6 client addresses (::ffff:a.b.c.d)
+// in existing query/device/stat rows to plain IPv4.
+func (s *Store) migrateV6ToV7(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	statements := []string{
+		`UPDATE dns_queries SET client_ip=substr(client_ip,8) WHERE client_ip LIKE '::ffff:%'`,
+		`INSERT INTO devices(ip,mac,hostname,display_name,note,source,first_seen_at_ms,last_seen_at_ms,updated_at_ms)
+		 SELECT substr(ip,8),mac,hostname,display_name,note,source,first_seen_at_ms,last_seen_at_ms,updated_at_ms
+		 FROM devices WHERE ip LIKE '::ffff:%'
+		 ON CONFLICT(ip) DO UPDATE SET
+		   mac=COALESCE(NULLIF(devices.mac,''),excluded.mac),
+		   hostname=COALESCE(NULLIF(devices.hostname,''),excluded.hostname),
+		   display_name=COALESCE(NULLIF(devices.display_name,''),excluded.display_name),
+		   note=CASE WHEN devices.note<>'' THEN devices.note ELSE excluded.note END,
+		   source=CASE WHEN devices.source<>'observed' THEN devices.source ELSE excluded.source END,
+		   first_seen_at_ms=MIN(devices.first_seen_at_ms,excluded.first_seen_at_ms),
+		   last_seen_at_ms=MAX(devices.last_seen_at_ms,excluded.last_seen_at_ms),
+		   updated_at_ms=MAX(devices.updated_at_ms,excluded.updated_at_ms)`,
+		`DELETE FROM devices WHERE ip LIKE '::ffff:%'`,
+		`INSERT INTO dns_stats_hourly_client(hour_start_ms,client_ip,route,query_count,error_count,cache_hit_count,latency_sum_us)
+		 SELECT hour_start_ms,substr(client_ip,8),route,SUM(query_count),SUM(error_count),SUM(cache_hit_count),SUM(latency_sum_us)
+		 FROM dns_stats_hourly_client WHERE client_ip LIKE '::ffff:%'
+		 GROUP BY hour_start_ms,substr(client_ip,8),route
+		 ON CONFLICT(hour_start_ms,client_ip,route) DO UPDATE SET
+		   query_count=dns_stats_hourly_client.query_count+excluded.query_count,
+		   error_count=dns_stats_hourly_client.error_count+excluded.error_count,
+		   cache_hit_count=dns_stats_hourly_client.cache_hit_count+excluded.cache_hit_count,
+		   latency_sum_us=dns_stats_hourly_client.latency_sum_us+excluded.latency_sum_us`,
+		`DELETE FROM dns_stats_hourly_client WHERE client_ip LIKE '::ffff:%'`,
+		`INSERT INTO dns_stats_hourly_client_domain(hour_start_ms,client_ip,qname,route,query_count)
+		 SELECT hour_start_ms,substr(client_ip,8),qname,route,SUM(query_count)
+		 FROM dns_stats_hourly_client_domain WHERE client_ip LIKE '::ffff:%'
+		 GROUP BY hour_start_ms,substr(client_ip,8),qname,route
+		 ON CONFLICT(hour_start_ms,client_ip,qname,route) DO UPDATE SET
+		   query_count=dns_stats_hourly_client_domain.query_count+excluded.query_count`,
+		`DELETE FROM dns_stats_hourly_client_domain WHERE client_ip LIKE '::ffff:%'`,
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("migrate controller schema v6 to v7: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=6`, baselineVersion); err != nil {
+		return fmt.Errorf("migrate controller schema v6 to v7: %w", err)
 	}
 	return tx.Commit()
 }

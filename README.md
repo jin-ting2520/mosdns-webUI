@@ -361,7 +361,7 @@ go -C mosdns test -v ./tests/integration
 
 ### 优化默认 mosdns 配置
 
-全新安装预置三组上游：`default_dns`（阿里 DoH，默认）、`domestic_dns`（阿里 + DNSPod DoH + UDP 备用）、`oversea_dns`（Cloudflare + Google DoH 竞速）。默认并发保护 2048/512、查询预算 3s、否定缓存 60s、DoH bootstrap `223.5.5.5:53`，并启用动态规则、查询审计、双栈地址族与热重载能力。
+二进制默认预置两组上游：`domestic_dns`（阿里 + DNSPod DoH）、`oversea_dns`（Google + Quad9 + Cloudflare DoH，经 SOCKS5，默认组）；Compose/local/integration 仍使用 mock/阿里默认组。默认并发保护 2048/512、查询预算 3s、否定缓存 30s、DoH bootstrap `223.5.5.5:53`，并启用动态规则、查询审计、双栈地址族与热重载能力。\n\n- 二进制默认 `include_answers: true`，查询详情可查看 Answer 区 A/AAAA 记录；应答诊断只保留在 controller 内存（最近 1024 条），controller 重启或缓存淘汰后旧查询无法再查看。
 
 - 生产 Compose：`deploy/docker-compose.yml`。
 - mosdns 配置模板：`deploy/mosdns/config.yaml.tmpl`（compose/local/integration）与 `deploy/mosdns/config.binary.yaml.tmpl`（二进制生产默认，监听 5335、默认 `oversea_dns`、回答审计开启）；运行配置由 `make configs` 或 Release 部署包生成。

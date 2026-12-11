@@ -25,7 +25,7 @@
 - `controller/internal/mosdnsconfig`：mosdns 配置版本管理（SQLite `mosdns_config_versions`，迁移 v3）。apply = validate → hot reload → 记录 active 版本；rollback 重新 apply 历史内容。版本唯一约束按配置 sha256 去重。
 - `controller/internal/ippref`：Cloudflare/GitHub 优选 IP（迁移 v5 的 `ip_pref_runs`/`ip_pref_results`）。测速任务异步执行、进度写入内存并落库；导出 CSV/hosts/JSON；应用时调用 `rules.Service.ReplaceSourceRules`，一次性替换同来源生成的 answer 规则并发布单个版本。
 - `controller/internal/rules/geosite.go`：极简 protobuf wire 解码器解析 geosite `.dat`（GeoSiteList → GeoSite → Domain），避免引入 v2ray 重型依赖；仅支持可映射为后缀域名的条目。
-- 迁移版本：v2 规则/查询 schema，v3 配置版本表，v4 订阅 `format/dat_code`，v5 优选 IP 表，v6 数据库更新元数据 `managed_datasets` 与订阅 `managed_dataset` 列。`Store.Migrate` 支持 v1→v6 逐级迁移，并在启动时校验基线表/列。
+- 迁移版本：v2 规则/查询 schema，v3 配置版本表，v4 订阅 `format/dat_code`，v5 优选 IP 表，v6 数据库更新元数据 `managed_datasets` 与订阅 `managed_dataset` 列，v7 将历史 `::ffff:` 客户端地址归并为 IPv4 并合并设备/统计行。`Store.Migrate` 支持 v1→v7 逐级迁移，并在启动时校验基线表/列。
 - `controller/internal/geodata`：下载并校验 GeoIP/GeoSite 数据库（默认 jsDelivr CDN，可配 GitHub 代理/自定义 URL），保存到 controller 数据目录 `datasets/`，每日定时更新；更新后刷新 managed GeoSet 路由订阅并异步刷新所有文本 URL 订阅。
 - 本地 GeoSet 订阅（`rule_subscriptions.managed_dataset='geosite'`）：分类从保存的 geosite.dat 读取，仅允许 `route/upstream`；数据库更新后按新文件重新提取域名并发布。访问规则不再允许 DAT 格式。
 - `controller/internal/upstreamprobe`：开启上游 `enable_pipeline` 前，向 `tcp://`/`tls://` 上游发送两个背靠背 DNS 查询，两个响应都返回才允许开启；mosdns `dynamic_forward.Upstream` 已支持并校验该字段（仅 tcp/tls）。

@@ -178,3 +178,45 @@ func TestConcurrentWritesUseConfiguredSQLiteStrategy(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrateV6ToV7NormalizesMappedClientIPs(t *testing.T) {
+	store, err := Open(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	db := store.DB()
+	now := int64(1_700_000_000_000)
+	for _, ip := range []string{"127.0.0.1", "::ffff:127.0.0.1", "::ffff:192.0.2.5"} {
+		if _, err := db.Exec(`INSERT INTO devices(ip,first_seen_at_ms,last_seen_at_ms,updated_at_ms) VALUES(?,?,?,?)`, ip, now, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`INSERT INTO dns_queries(event_id,timestamp_unix_ms,client_ip,qname,qtype,qclass,route,route_source,cache_hit,snapshot_version,result_class,latency_us,created_at_ms) VALUES('mapped-query',?,?,?,?,?,?,?,?,?,?,?,?)`, now, "::ffff:127.0.0.1", "example.com", 1, 1, "forward", "default", 0, 1, "success", 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO dns_stats_hourly_client(hour_start_ms,client_ip,route,query_count,error_count,cache_hit_count,latency_sum_us) VALUES(?,?,?,?,?,?,?),(?,?,?,?,?,?,?)`, now, "127.0.0.1", "forward", 1, 0, 0, 10, now, "::ffff:127.0.0.1", "forward", 2, 1, 1, 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.migrateV6ToV7(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var mapped int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM devices WHERE ip LIKE '::ffff:%'`).Scan(&mapped); err != nil || mapped != 0 {
+		t.Fatalf("mapped devices=%d err=%v", mapped, err)
+	}
+	var count, errors, hits, latency int64
+	if err := db.QueryRow(`SELECT query_count,error_count,cache_hit_count,latency_sum_us FROM dns_stats_hourly_client WHERE client_ip='127.0.0.1'`).Scan(&count, &errors, &hits, &latency); err != nil {
+		t.Fatal(err)
+	}
+	if count != 3 || errors != 1 || hits != 1 || latency != 30 {
+		t.Fatalf("stats not merged: count=%d errors=%d hits=%d latency=%d", count, errors, hits, latency)
+	}
+	var client string
+	if err := db.QueryRow(`SELECT client_ip FROM dns_queries WHERE event_id='mapped-query'`).Scan(&client); err != nil || client != "127.0.0.1" {
+		t.Fatalf("query client=%q err=%v", client, err)
+	}
+}

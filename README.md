@@ -69,7 +69,7 @@ systemctl disable systemd-resolved
 
 ## 快速运行
 
-DNS 服务会占用宿主机的 `53/udp`、`53/tcp`，管理界面占用 `8080/tcp`；请先停止或迁移已有 DNS 服务，并确认这些端口未被占用。
+二进制默认让 mosdns 监听 `5335/udp`、`5335/tcp`，预留给前置 AdGuard Home（监听 `53`，上游 `127.0.0.1:5335`）；管理界面占用 `8080/tcp`。如果不用 AdGuard，可把监听端口改回 `53`。请先停止或迁移已有 DNS 服务，并确认端口未被占用。
 
 ### 方式一: 脚本安装
 
@@ -364,7 +364,7 @@ go -C mosdns test -v ./tests/integration
 全新安装预置三组上游：`default_dns`（阿里 DoH，默认）、`domestic_dns`（阿里 + DNSPod DoH + UDP 备用）、`oversea_dns`（Cloudflare + Google DoH 竞速）。默认并发保护 2048/512、查询预算 3s、否定缓存 60s、DoH bootstrap `223.5.5.5:53`，并启用动态规则、查询审计、双栈地址族与热重载能力。
 
 - 生产 Compose：`deploy/docker-compose.yml`。
-- mosdns 配置模板：`deploy/mosdns/config.yaml.tmpl`；运行配置由 `make configs` 或 Release 部署包生成。
+- mosdns 配置模板：`deploy/mosdns/config.yaml.tmpl`（compose/local/integration）与 `deploy/mosdns/config.binary.yaml.tmpl`（二进制生产默认，监听 5335、默认 `oversea_dns`、回答审计开启）；运行配置由 `make configs` 或 Release 部署包生成。
 - controller 配置模板：`deploy/controller/config.yaml.tmpl`；运行配置由 `make configs` 或 Release 部署包生成。
 - 持久化数据：Compose 命名卷 `mosdns-state`（快照和缓存）与 `controller-state`（SQLite）。
 - 密钥目录：`deploy/secrets/`，只保留 `.gitkeep`，实际 token 被 Git 忽略。

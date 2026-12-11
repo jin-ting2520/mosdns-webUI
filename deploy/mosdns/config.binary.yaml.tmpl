@@ -1,0 +1,147 @@
+# 二进制安装默认配置（binary profile）。
+# 本模板由 deploy/render-mosdns-config.sh 渲染；${...} 为渲染变量，$plugin_tag 为插件引用。
+# 默认值取自 2026-12 运行中的生产配置：监听 5335、默认走 oversea_dns、
+# 国内/国外分流组、回答审计开启、上游组使用 ECS client_subnet 与 10 MiB 缓存。
+# 动态规则、订阅源、优选 IP 的实际结果由 WebUI 管理，不属于本启动配置。
+
+log:
+  level: info
+
+api:
+  http: "${MOSDNS_API_LISTEN}"
+
+plugins:
+  - tag: dynamic_rules
+    type: dynamic_rule_engine
+    args:
+      snapshot_file: "${MOSDNS_STATE_DIR}/dynamic-rules.json"
+      backup_file: "${MOSDNS_STATE_DIR}/dynamic-rules.json.bak"
+      auth_token_file: "${MOSDNS_TOKEN_FILE}"
+      max_rules: 200000
+      max_regexp_rules: 500
+      max_request_body_bytes: 67108864
+      fail_open_on_snapshot_error: true
+      marks:
+        access_block: 1001
+        access_allow: 1002
+        no_log: 1201
+        local_answer: 1301
+
+  - tag: address_family
+    type: dynamic_address_family
+    args:
+      snapshot_file: "${MOSDNS_STATE_DIR}/address-family.json"
+      backup_file: "${MOSDNS_STATE_DIR}/address-family.json.bak"
+      auth_token_file: "${MOSDNS_TOKEN_FILE}"
+      initial: { version: 1, mode: "dual_stack" }
+
+  - tag: query_audit
+    type: query_audit
+    args:
+      endpoint: "${QUERY_AUDIT_ENDPOINT}"
+      auth_token_file: "${MOSDNS_TOKEN_FILE}"
+      queue_size: ${QUERY_AUDIT_QUEUE_SIZE}
+      batch_size: ${QUERY_AUDIT_BATCH_SIZE}
+      flush_interval: "250ms"
+      request_timeout: "${QUERY_AUDIT_TIMEOUT}"
+      max_retries: ${QUERY_AUDIT_RETRIES}
+      include_answers: ${QUERY_AUDIT_INCLUDE_ANSWERS}
+      include_error_text: true
+      max_error_text_bytes: 256
+      marks:
+        access_block: 1001
+        no_log: 1201
+        cache_hit: 2101
+
+  - tag: config_manager
+    type: config_manager
+    args:
+      config_file: "${MOSDNS_CONFIG_FILE}"
+      auth_token_file: "${MOSDNS_TOKEN_FILE}"
+
+  - tag: dynamic_upstreams
+    type: dynamic_upstream_registry
+    args:
+      snapshot_file: "${MOSDNS_STATE_DIR}/upstream-registry.json"
+      backup_file: "${MOSDNS_STATE_DIR}/upstream-registry.json.bak"
+      auth_token_file: "${MOSDNS_TOKEN_FILE}"
+      initial_snapshot:
+        schema_version: 2
+        version: 1
+        default_group_id: oversea_dns
+        cache:
+          enabled: true
+          lazy_ttl: 604800
+          negative: { enabled: true, ttl: 30 }
+        protection:
+          global_max_in_flight: 2048
+          default_group_max_in_flight: 512
+          default_group_query_timeout_ms: 3000
+          overload_action: servfail
+        groups:
+          # 国内组：阿里 / DNSPod DoH。如需 NextDNS，请在「上游 DNS」页面添加自己的 profile。
+          - id: domestic_dns
+            name: 国内上游
+            enabled: true
+            mode: race
+            concurrent: 2
+            bootstrap: "223.5.5.5:53"
+            bootstrap_version: 46
+            ecs: { mode: client_subnet, mask4: 24, mask6: 48 }
+            cache: { enabled: true, size: 10240 }
+            upstreams:
+              - { tag: ali_doh, addr: "https://dns.alidns.com/dns-query", priority: 100, weight: 2, timeout_ms: 1500 }
+              - { tag: dnspod_doh, addr: "https://doh.pub/dns-query", priority: 100, weight: 2, timeout_ms: 1500 }
+          # 国外组：Google / Quad9 / Cloudflare DoH，经本机 SOCKS5 代理；默认组。
+          - id: oversea_dns
+            name: 国外上游
+            enabled: true
+            mode: race
+            concurrent: 2
+            socks5: "127.0.0.1:8521"
+            bootstrap: "223.5.5.5:53"
+            bootstrap_version: 46
+            ecs: { mode: client_subnet, mask4: 24, mask6: 48 }
+            cache: { enabled: true, size: 10240 }
+            upstreams:
+              - { tag: google_doh, addr: "https://dns.google/dns-query", priority: 100, weight: 2, timeout_ms: 2000 }
+              - { tag: quad9_doh, addr: "https://dns.quad9.net/dns-query", priority: 150, weight: 2, timeout_ms: 1200 }
+              - { tag: cloudflare_doh, addr: "https://cloudflare-dns.com/dns-query", priority: 200, weight: 1, timeout_ms: 1000 }
+
+  # 优选 IP 响应改写；测速结果由 WebUI 写入 args，默认空。
+  - tag: ip_pref_blackhole
+    type: sequence
+    args: []
+
+  - tag: forward_routes
+    type: sequence
+    args:
+      - exec: $dynamic_upstreams
+      - exec: $ip_pref_blackhole
+      - exec: accept
+
+  - tag: main
+    type: sequence
+    args:
+      - exec: $query_audit
+      - exec: $dynamic_rules
+      - matches:
+          - mark 1001
+        exec: reject 3
+      - matches:
+          - mark 1301
+        exec: accept
+      - exec: $address_family
+      - exec: goto forward_routes
+
+  - tag: udp_server
+    type: udp_server
+    args:
+      entry: main
+      listen: "${DNS_LISTEN}"
+
+  - tag: tcp_server
+    type: tcp_server
+    args:
+      entry: main
+      listen: "${DNS_LISTEN}"

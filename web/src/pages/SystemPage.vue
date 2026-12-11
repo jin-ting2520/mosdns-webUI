@@ -40,7 +40,7 @@ onMounted(load)
       <div class="inline-controls"><NButton @click="load" :loading="loading">刷新</NButton><NButton type="warning" @click="flush" :loading="loading">清空缓存</NButton></div>
     </header>
     <div v-if="status" class="summary-grid">
-      <section><h2>Controller</h2><dl class="status-list"><dt>版本</dt><dd>{{ status.controller.version }}</dd><dt>数据库</dt><dd>{{ bytes(status.database.bytes) }}</dd><dt>WAL</dt><dd>{{ bytes(status.database.wal_bytes) }}</dd><dt>Ingest 队列</dt><dd>{{ status.ingest_queue_depth }}</dd></dl></section>
+      <section><h2>WebUI</h2><dl class="status-list"><dt>版本</dt><dd>{{ status.controller.version }}</dd><dt>数据库</dt><dd>{{ bytes(status.database.bytes) }}</dd><dt>WAL</dt><dd>{{ bytes(status.database.wal_bytes) }}</dd><dt>Ingest 队列</dt><dd>{{ status.ingest_queue_depth }}</dd></dl></section>
       <section><h2>mosdns</h2><dl v-if="status.mosdns" class="status-list"><dt>状态</dt><dd>{{ status.mosdns.state }}</dd><dt>规则版本</dt><dd>{{ status.mosdns.snapshot_version }}</dd><dt>校验和</dt><dd class="mono">{{ status.mosdns.checksum }}</dd></dl><p v-else class="muted">{{ status.mosdns_error || '运行时状态未知' }}</p></section>
       <section><h2>维护记录</h2><dl class="status-list"><dt>最近 ingest</dt><dd>{{ status.last_successful_ingest_at || '-' }}</dd><dt>最近清理</dt><dd>{{ status.last_retention_at || '-' }}</dd></dl></section>
     </div>

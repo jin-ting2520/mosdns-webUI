@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import * as echarts from 'echarts'
 import { NButton, NSpin } from 'naive-ui'
-import { api, type DashboardSummary, type LatencyPoint } from '@/lib/api'
+import { api, type DashboardSummary, type LatencyPoint, type SystemStatus } from '@/lib/api'
 import { formatLatencyMs } from '@/lib/format'
 import { notify } from '@/lib/notify'
 
@@ -12,7 +13,13 @@ const summary = ref<DashboardSummary>({ query_count: 0, last_hour_query_count: 0
 const domains = ref<StatItem[]>([])
 const blockedDomains = ref<StatItem[]>([])
 const clients = ref<StatItem[]>([])
+const upstreamGroups = ref<StatItem[]>([])
 const latency = ref<LatencyPoint[]>([])
+const status = ref<SystemStatus | null>(null)
+const trendElement = ref<HTMLElement | null>(null)
+const distributionElement = ref<HTMLElement | null>(null)
+let trendChart: echarts.ECharts | undefined
+let distributionChart: echarts.ECharts | undefined
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 
 const averageLatency = computed(() => formatLatencyMs(summary.value.average_latency_us))
@@ -22,9 +29,41 @@ const querySpark = computed(() => sparkPath(latency.value.map((item) => item.que
 const blockSpark = computed(() => sparkPath(latency.value.map((item) => item.policy_block_count ?? 0)))
 const cacheSpark = computed(() => sparkPath(latency.value.map((item) => item.cache_hit_count ?? 0)))
 const latencySpark = computed(() => sparkPath(latency.value.map((item) => item.average_latency_us / 1000)))
+const errorRate = computed(() => percent(summary.value.processing_error_count))
+const webuiReady = computed(() => Boolean(status.value))
+const mosdnsReady = computed(() => status.value?.mosdns?.state === 'ready')
 
 function percent(value: number, total = summary.value.query_count) { return total ? `${((value / total) * 100).toFixed(2)}%` : '0.00%' }
 function number(value: number) { return value.toLocaleString() }
+function memory(bytes?: number) { return bytes && bytes > 0 ? `${(bytes / 1024 / 1024).toFixed(1)} MiB` : '-' }
+function chartLabel(timestamp: number) { return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }
+function renderCharts() {
+  if (!trendElement.value || !distributionElement.value) return
+  trendChart ??= echarts.init(trendElement.value)
+  distributionChart ??= echarts.init(distributionElement.value)
+  const labels = latency.value.map((item) => chartLabel(item.hour_start_ms))
+  trendChart.setOption({
+    animationDuration: 250,
+    color: ['#4f6fad', '#e7793c'],
+    grid: { top: 30, right: 18, bottom: 30, left: 46 },
+    tooltip: { trigger: 'axis' },
+    legend: { data: ['查询数', '平均延迟'], left: 'center', top: 0, textStyle: { fontSize: 12 } },
+    xAxis: { type: 'category', data: labels, axisTick: { show: false }, axisLabel: { color: '#718084', fontSize: 11 } },
+    yAxis: [{ type: 'value', name: '请求', minInterval: 1, splitLine: { lineStyle: { color: '#edf1f1' } }, axisLabel: { color: '#718084' } }, { type: 'value', name: 'ms', splitLine: { show: false }, axisLabel: { color: '#718084' } }],
+    series: [
+      { name: '查询数', type: 'bar', data: latency.value.map((item) => item.query_count), barMaxWidth: 18, itemStyle: { color: '#8aa6dd', borderRadius: [3, 3, 0, 0] } },
+      { name: '平均延迟', type: 'line', yAxisIndex: 1, data: latency.value.map((item) => Number((item.average_latency_us / 1000).toFixed(2))), smooth: true, symbol: 'none', lineStyle: { width: 2, color: '#e7793c' } },
+    ],
+  }, true)
+  distributionChart.setOption({
+    animationDuration: 250,
+    color: ['#4f6fad', '#1f9d55', '#e7793c', '#d15252', '#7c8db5'],
+    tooltip: { trigger: 'item', formatter: '{b}: {c} ({d}%)' },
+    legend: { bottom: 0, icon: 'circle', textStyle: { fontSize: 12 } },
+    series: [{ type: 'pie', radius: ['48%', '72%'], center: ['50%', '45%'], label: { show: false }, data: upstreamGroups.value.map((item) => ({ name: String(item.value), value: item.query_count })) }],
+  }, true)
+}
+function resizeCharts() { trendChart?.resize(); distributionChart?.resize() }
 function formatValue(value: string | number) { return typeof value === 'number' ? value.toLocaleString() : String(value) }
 function maxCount(items: StatItem[]) { return items.reduce((max, item) => Math.max(max, item.query_count), 1) }
 function barWidth(item: StatItem, items: StatItem[]) { return `${Math.max(3, (item.query_count / maxCount(items)) * 100)}%` }
@@ -42,18 +81,24 @@ function sparkPath(values: number[]) {
 
 async function load() {
   try {
-    const [nextSummary, nextDomains, nextBlocked, nextClients, nextLatency] = await Promise.all([
+    const [nextSummary, nextDomains, nextBlocked, nextClients, nextUpstreamGroups, nextLatency, nextStatus] = await Promise.all([
       api.summary(),
       api.statistic('domains'),
       api.statistic('blocked_domains'),
       api.statistic('clients'),
+      api.statistic('upstream_groups'),
       api.latency(),
+      api.systemStatus(),
     ])
     summary.value = nextSummary
     domains.value = (nextDomains.items ?? []).slice(0, 10)
     blockedDomains.value = (nextBlocked.items ?? []).slice(0, 10)
     clients.value = (nextClients.items ?? []).slice(0, 10)
+    upstreamGroups.value = nextUpstreamGroups.items ?? []
     latency.value = nextLatency.items ?? []
+    status.value = nextStatus
+    await nextTick()
+    renderCharts()
   } catch (error) {
     notify.error(error instanceof Error ? error.message : '无法加载运行概览')
   } finally {
@@ -62,10 +107,16 @@ async function load() {
 }
 
 onMounted(() => {
+  window.addEventListener('resize', resizeCharts)
   void load()
   refreshTimer = setInterval(() => { if (!document.hidden) void load() }, 30000)
 })
-onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', resizeCharts)
+  if (refreshTimer) clearInterval(refreshTimer)
+  trendChart?.dispose()
+  distributionChart?.dispose()
+})
 </script>
 
 <template>
@@ -104,6 +155,40 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
           <svg class="overview-spark" viewBox="0 0 240 46" preserveAspectRatio="none"><path :d="latencySpark" fill="none" stroke="#4f6fad" stroke-width="2" /></svg>
           <p class="overview-foot">24 小时单次查询平均耗时</p>
         </article>
+      </div>
+
+      <div class="overview-health">
+        <article class="overview-health-card">
+          <div class="overview-health-head"><span class="health-dot" :class="webuiReady ? 'healthy' : 'unhealthy'" /><span>WebUI 状态</span></div>
+          <strong>{{ webuiReady ? '运行中' : '状态未知' }}</strong>
+          <small>{{ status?.controller.version || '版本未知' }}</small>
+        </article>
+        <article class="overview-health-card">
+          <div class="overview-health-head"><span class="health-dot" :class="mosdnsReady ? 'healthy' : 'unhealthy'" /><span>mosdns 状态</span></div>
+          <strong>{{ status?.mosdns?.state ?? status?.mosdns_error ?? '未知' }}</strong>
+          <small>规则版本 {{ status?.mosdns?.snapshot_version ?? '-' }}</small>
+        </article>
+        <article class="overview-health-card">
+          <div class="overview-health-head"><span>内存占用</span></div>
+          <strong>{{ memory(status?.controller_memory_rss_bytes) }} / {{ memory(status?.mosdns?.memory_rss_bytes) }}</strong>
+          <small>WebUI / mosdns · 数据库 {{ memory(status?.database.bytes) }}</small>
+        </article>
+        <article class="overview-health-card">
+          <div class="overview-health-head"><span>错误率</span><span class="overview-badge red">{{ errorRate }}</span></div>
+          <strong>{{ number(summary.processing_error_count) }}</strong>
+          <small>处理错误次数 · 负向应答不计错误</small>
+        </article>
+      </div>
+
+      <div class="overview-charts">
+        <section class="overview-chart-card wide">
+          <header><h2>查询与延迟趋势</h2><span>最近 24 小时 · 按小时聚合</span></header>
+          <div ref="trendElement" class="overview-chart-canvas" />
+        </section>
+        <section class="overview-chart-card">
+          <header><h2>路由分布</h2><span>最近 24 小时上游组查询占比</span></header>
+          <div ref="distributionElement" class="overview-chart-canvas" />
+        </section>
       </div>
 
       <div class="overview-tables">

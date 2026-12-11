@@ -71,7 +71,7 @@ defineExpose({ load })
 <template>
   <div class="dns-settings-panel">
     <div class="dns-settings-heading">
-      <div><h2>DNS 解析与运行参数</h2><p class="field-hint">这些设置由 controller 管理动态规则/上游注册表，保存后热更新，不需要重启 mosdns（监听端口除外）。</p></div>
+      <div><h2>DNS 解析与运行参数</h2><p class="field-hint">这些设置由 WebUI 管理动态规则/上游注册表，保存后热更新，不需要重启 mosdns（监听端口除外）。</p></div>
       <div class="inline-controls">
         <NButton :loading="loading" @click="load">刷新</NButton>
         <NButton :loading="saving" :disabled="loading" type="primary" @click="save">保存 DNS 设置</NButton>

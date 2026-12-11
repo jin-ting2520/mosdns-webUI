@@ -90,7 +90,7 @@ func DefaultConfig() Config {
 			MaxLatencyMS:      300,
 			TTL:               300,
 			Priority:          100,
-			Apply:             false,
+			Apply:             true,
 		},
 		GitHub: KindConfig{
 			Enabled:           false,
@@ -109,7 +109,7 @@ func DefaultConfig() Config {
 			MaxLatencyMS:      500,
 			TTL:               300,
 			Priority:          100,
-			Apply:             false,
+			Apply:             true,
 		},
 	}
 }
@@ -447,6 +447,15 @@ func (s *Service) execute(runID int64, kind string, profile KindConfig, active *
 	active.run.Error = errorText
 	active.run.Results = results
 	active.mu.Unlock()
+	if status == "succeeded" && profile.Apply {
+		go func() {
+			applyCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			if _, applyErr := s.Apply(applyCtx, runID, 0, "auto", ""); applyErr != nil {
+				s.logger.Error("auto apply ip preference failed", "run_id", runID, "error", applyErr)
+			}
+		}()
+	}
 }
 
 func (s *Service) measure(ctx context.Context, kind string, profile KindConfig, active *activeRun) ([]Result, int, int, error) {

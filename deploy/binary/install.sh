@@ -23,6 +23,12 @@ install -o root -g mosdns-manager -m 0660 "${package_dir}/etc/mosdns/config.yaml
 install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/controller/config.yaml" /etc/mosdns-manager/controller.yaml
 install -m 0644 "${package_dir}/systemd/mosdns.service" /etc/systemd/system/mosdns.service
 install -m 0644 "${package_dir}/systemd/mosdns-controller.service" /etc/systemd/system/mosdns-controller.service
+# Allow the controller user to restart only mosdns.service (WebUI restart button).
+if [[ -f "${package_dir}/polkit/50-mosdns-controller.rules" ]]; then
+  install -d -m 0755 /etc/polkit-1/rules.d
+  install -m 0644 "${package_dir}/polkit/50-mosdns-controller.rules" /etc/polkit-1/rules.d/50-mosdns-controller.rules
+  systemctl try-reload-or-restart polkit 2>/dev/null || true
+fi
 
 if [[ ! -f /etc/mosdns-manager/mosdns_control_token ]]; then
   umask 077

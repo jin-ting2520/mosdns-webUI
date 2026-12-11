@@ -10,7 +10,6 @@ export interface QueryEvent { id: number; event_id: string; timestamp_unix_ms: n
 export interface AnswerDiagnostics { answer_ips: string[]; answer_records: string[] }
 export type QueryParams = Record<string, string | number | boolean | undefined>
 export interface Device { id: number; ip: string; mac: string; hostname: string; display_name: string; note: string; source: string; first_seen_at_ms: number; last_seen_at_ms: number; query_count_24h: number }
-export interface AuditLog { id: number; admin_username: string; action: string; resource_type: string; resource_id: string; result: string; error_code: string; created_at_ms: number }
 export interface Upstream { tag: string; addr: string; priority: number; weight: number; timeout_ms: number }
 export interface UpstreamProtection { global_max_in_flight: number; default_group_max_in_flight: number; default_group_query_timeout_ms: number; overload_action: 'servfail' | 'refused' | 'drop' }
 export interface RuntimeConcurrency { in_flight: number; limit: number }
@@ -25,8 +24,8 @@ export interface SubscriptionBinding { id: number; upstream_group_id: string; pr
 export interface RuleSubscription { id: number; category: string; action: string; kind: 'url' | 'upload'; format?: 'text' | 'dat'; dat_code?: string; name: string; source_url: string; refresh_interval_seconds: number; enabled: boolean; rule_count: number; last_checked_at_ms: number; last_success_at_ms: number; last_error: string; created_at_ms: number; updated_at_ms: number; binding?: SubscriptionBinding }
 export interface RuleSubscriptionInput { category: string; action: string; name: string; source_url: string; format?: 'text' | 'dat'; dat_code?: string; refresh_interval_seconds: number; enabled: boolean; upstream_group_id?: string; priority?: number; expected_upstream_registry_version?: number }
 export interface SubscriptionBindingInput { upstream_group_id: string; priority: number; expected_upstream_registry_version: number }
-export interface DashboardSummary { query_count: number; last_hour_query_count: number; average_latency_us: number; p95_latency_us: number; p95_sample_count: number; max_latency_us: number; error_count: number; processing_error_count: number; success_count: number; negative_answer_count: number; policy_block_count: number; cache_hit_count: number }
-export interface LatencyPoint { hour_start_ms: number; query_count: number; average_latency_us: number; max_latency_us: number }
+export interface DashboardSummary { query_count: number; last_hour_query_count: number; recent_qps: number; average_latency_us: number; p95_latency_us: number; p95_sample_count: number; max_latency_us: number; error_count: number; processing_error_count: number; success_count: number; negative_answer_count: number; policy_block_count: number; cache_hit_count: number }
+export interface LatencyPoint { hour_start_ms: number; query_count: number; average_latency_us: number; max_latency_us: number; policy_block_count: number; cache_hit_count: number }
 export interface SystemStatus { controller: Record<string, string>; controller_memory_rss_bytes: number; database: { bytes: number; wal_bytes: number }; mosdns?: { state: string; snapshot_version: number; checksum: string; memory_rss_bytes: number }; mosdns_error?: string; audit?: { queue_depth: number; queue_capacity: number; dropped_events: number }; audit_error?: string; ingest_queue_depth: number; last_successful_ingest_at?: string; last_retention_at?: string }
 
 // CSRF token 只保留在当前浏览器会话，刷新后仍可继续操作已有服务端 session。
@@ -93,7 +92,7 @@ export const api = {
   logout: () => request<{ logged_out: boolean }>('/auth/logout', { method: 'POST' }),
   changePassword: (currentPassword: string, newPassword: string) => request<{ changed: boolean }>('/auth/change-password', { method: 'POST', body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }) }),
   summary: () => request<DashboardSummary>('/stats/summary'),
-  statistic: (kind: 'domains' | 'clients' | 'routes' | 'rcode' | 'upstream_groups') => request<{ items: Array<{ value: string | number; query_count: number }> }>(kind === 'domains' ? '/stats/top-domains' : kind === 'clients' ? '/stats/top-clients' : kind === 'upstream_groups' ? '/stats/upstream-groups' : `/stats/${kind}`),
+  statistic: (kind: 'domains' | 'blocked_domains' | 'clients' | 'routes' | 'rcode' | 'upstream_groups') => request<{ items: Array<{ value: string | number; query_count: number }> }>(kind === 'domains' ? '/stats/top-domains' : kind === 'blocked_domains' ? '/stats/top-blocked-domains' : kind === 'clients' ? '/stats/top-clients' : kind === 'upstream_groups' ? '/stats/upstream-groups' : `/stats/${kind}`),
   latency: () => request<{ items: LatencyPoint[] }>('/stats/latency'),
   upstreamRuntimeStatus: () => request<UpstreamRuntimeStatus>('/stats/upstream-runtime'),
   queries: (params: QueryParams) => request<{ items: QueryEvent[]; next_cursor?: string }>(`/queries?${new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined && value !== '') as Array<[string, string]>).toString()}`),
@@ -115,6 +114,7 @@ export const api = {
   versions: () => request<{ items: Version[] }>('/rule-versions'),
   rollback: (version: number, expectedUpstreamRegistryVersion: number) => request<Version>(`/rule-versions/${version}/rollback`, { method: 'POST', body: JSON.stringify({ expected_upstream_registry_version: expectedUpstreamRegistryVersion }) }),
   reconcile: () => request<{ state: string }>('/rule-versions/reconcile', { method: 'POST', body: '{}' }),
+  restartMosdns: () => request<{ restarted: boolean; unit: string }>('/system/restart-mosdns', { method: 'POST', body: '{}' }),
   devices: () => request<{ items: Device[] }>('/devices'),
   updateDevice: (id: number, patch: { display_name?: string; note?: string }) => request<Device>(`/devices/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   systemStatus: () => request<SystemStatus>('/system/status'),
@@ -127,7 +127,6 @@ export const api = {
   settings: () => request<Settings>('/settings'),
   updateSettings: (settings: Settings) => request<Settings>('/settings', { method: 'PUT', body: JSON.stringify(settings) }),
   clearQueryHistory: () => request<{ cleared: boolean }>('/settings/query-history/clear', { method: 'POST', body: '{}' }),
-  auditLogs: (params: QueryParams = {}) => request<{ items: AuditLog[]; next_cursor?: string }>(`/audit-logs?${new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined && value !== '') as Array<[string, string]>).toString()}`),
   mosdnsConfig: () => request<MosdnsConfigSnapshot>('/mosdns-config'),
   mosdnsConfigSchema: () => request<MosdnsConfigSchema>('/mosdns-config/schema'),
   mosdnsConfigVersions: (limit = 50) => request<{ items: MosdnsConfigVersion[] }>(`/mosdns-config/versions?limit=${limit}`),

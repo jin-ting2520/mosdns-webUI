@@ -857,3 +857,24 @@ func TestBindingCreateAndGroupDisableAreSerialized(t *testing.T) {
 		t.Fatalf("group enabled=%t bindings=%d", groupEnabled, bindings)
 	}
 }
+
+func TestRoutePriorityMustBeUnique(t *testing.T) {
+	service, _ := testService(t)
+	first := routeRule()
+	first.Priority = 10
+	if _, err := service.Create(context.Background(), first, 1, "p1", "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	duplicate := routeRule()
+	duplicate.Pattern = "other-route.example"
+	duplicate.Priority = 10
+	if _, err := service.Create(context.Background(), duplicate, 1, "p2", "127.0.0.1"); err == nil || !strings.Contains(err.Error(), "执行顺序") {
+		t.Fatalf("duplicate route priority error = %v", err)
+	}
+	next := routeRule()
+	next.Pattern = "next-route.example"
+	next.Priority = 11
+	if _, err := service.Create(context.Background(), next, 1, "p3", "127.0.0.1"); err != nil {
+		t.Fatalf("unique route priority was rejected: %v", err)
+	}
+}

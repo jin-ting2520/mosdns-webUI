@@ -459,7 +459,7 @@ func (s *Service) UpdateSubscriptionBinding(ctx context.Context, id int64, input
 	if item.Category != "route" || item.Binding == nil {
 		return Subscription{}, Version{}, errors.New("subscription is not a route subscription")
 	}
-	if err := s.validateBinding(ctx, input.UpstreamGroupID, input.Priority, input.ExpectedUpstreamRegistryVersion); err != nil {
+	if err := s.validateBinding(ctx, input.UpstreamGroupID, input.Priority, input.ExpectedUpstreamRegistryVersion, item.ID); err != nil {
 		return Subscription{}, Version{}, err
 	}
 	if item.Binding.UpstreamGroupID == strings.TrimSpace(input.UpstreamGroupID) && item.Binding.Priority == input.Priority {
@@ -524,10 +524,10 @@ func (s *Service) validateSubscriptionBinding(ctx context.Context, input Subscri
 	if input.Priority == nil || input.ExpectedUpstreamRegistryVersion == nil || strings.TrimSpace(input.UpstreamGroupID) == "" {
 		return errors.New("route subscriptions require upstream_group_id, priority, and expected_upstream_registry_version")
 	}
-	return s.validateBinding(ctx, input.UpstreamGroupID, *input.Priority, *input.ExpectedUpstreamRegistryVersion)
+	return s.validateBinding(ctx, input.UpstreamGroupID, *input.Priority, *input.ExpectedUpstreamRegistryVersion, 0)
 }
 
-func (s *Service) validateBinding(ctx context.Context, groupID string, priority int, expectedVersion uint64) error {
+func (s *Service) validateBinding(ctx context.Context, groupID string, priority int, expectedVersion uint64, excludeSubscriptionID int64) error {
 	if priority < 0 || priority > 1000 {
 		return errors.New("priority must be between 0 and 1000")
 	}
@@ -539,12 +539,59 @@ func (s *Service) validateBinding(ctx context.Context, groupID string, priority 
 		return mosdnsclient.ErrConflict
 	}
 	groupID = strings.TrimSpace(groupID)
+	groupOK := false
 	for _, group := range registry.Groups {
 		if group.ID == groupID && group.Enabled {
-			return nil
+			groupOK = true
+			break
 		}
 	}
-	return errors.New("upstream group must exist and be enabled")
+	if !groupOK {
+		return errors.New("upstream group must exist and be enabled")
+	}
+	// Execution order must be unique across manual route rules and subscription
+	// bindings; otherwise config order falls back to database IDs.
+	used := make(map[int]string)
+	rows, err := s.store.DB().QueryContext(ctx, `SELECT priority,pattern FROM domain_rules WHERE category='route' AND action='upstream'`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var usedPriority int
+		var pattern string
+		if err := rows.Scan(&usedPriority, &pattern); err != nil {
+			rows.Close()
+			return err
+		}
+		used[usedPriority] = "路由规则 " + pattern
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	subRows, err := s.store.DB().QueryContext(ctx, `SELECT b.priority,s.name FROM subscription_bindings b JOIN rule_subscriptions s ON s.id=b.subscription_id WHERE s.category='route' AND s.action='upstream' AND b.subscription_id<>?`, excludeSubscriptionID)
+	if err != nil {
+		return err
+	}
+	for subRows.Next() {
+		var usedPriority int
+		var name string
+		if err := subRows.Scan(&usedPriority, &name); err != nil {
+			subRows.Close()
+			return err
+		}
+		used[usedPriority] = "订阅源 " + name
+	}
+	if err := subRows.Err(); err != nil {
+		subRows.Close()
+		return err
+	}
+	subRows.Close()
+	if owner, exists := used[priority]; exists {
+		return fmt.Errorf("执行顺序 %d 已被%s使用；路由规则和订阅源的执行顺序必须唯一", priority, owner)
+	}
+	return nil
 }
 
 func (s *Service) subscriptionFailure(ctx context.Context, item Subscription, cause error) error {
@@ -633,26 +680,108 @@ func parseTextSubscription(body []byte) ([]string, error) {
 	if len(body) == 0 || len(body) > maxSubscriptionSize {
 		return nil, errors.New("subscription file must contain 1..20971520 bytes")
 	}
+	lines := strings.Split(string(body), "\n")
+	flexible := false
+	for _, raw := range lines {
+		if isFlexibleSubscriptionLine(raw) {
+			flexible = true
+			break
+		}
+	}
 	seen := map[string]bool{}
 	patterns := []string{}
-	for lineNo, raw := range strings.Split(string(body), "\n") {
+	for lineNo, raw := range lines {
 		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") || strings.HasPrefix(line, "//") {
 			continue
 		}
-		pattern, err := normalize(line, "domain")
-		if err != nil {
-			return nil, fmt.Errorf("invalid subscription domain at line %d: %w", lineNo+1, err)
+		candidates := extractDomainPatterns(line)
+		if len(candidates) == 0 {
+			if flexible {
+				continue
+			}
+			pattern, err := normalize(line, "domain")
+			if err != nil {
+				return nil, fmt.Errorf("invalid subscription domain at line %d: %w", lineNo+1, err)
+			}
+			candidates = []string{pattern}
 		}
-		if !seen[pattern] {
-			seen[pattern] = true
-			patterns = append(patterns, pattern)
+		for _, candidate := range candidates {
+			pattern, err := normalize(candidate, "domain")
+			if err != nil {
+				if flexible {
+					continue
+				}
+				return nil, fmt.Errorf("invalid subscription domain at line %d: %w", lineNo+1, err)
+			}
+			if !seen[pattern] {
+				seen[pattern] = true
+				patterns = append(patterns, pattern)
+			}
 		}
 	}
 	if len(patterns) == 0 {
 		return nil, errors.New("subscription file contains no domains")
 	}
 	return patterns, nil
+}
+
+// isFlexibleSubscriptionLine detects hosts files and Adblock-style filter lists,
+// which need per-line extraction instead of strict "one domain per line" mode.
+func isFlexibleSubscriptionLine(line string) bool {
+	line = strings.TrimSpace(line)
+	if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") {
+		return false
+	}
+	if strings.HasPrefix(line, "||") || strings.HasPrefix(line, "|") || strings.HasPrefix(line, "@@") {
+		return true
+	}
+	if strings.Contains(line, "##") || strings.Contains(line, "#@#") {
+		return true
+	}
+	fields := strings.Fields(line)
+	if len(fields) >= 2 {
+		if _, err := netip.ParseAddr(fields[0]); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// extractDomainPatterns extracts domain candidates from hosts/Adblock lines.
+func extractDomainPatterns(line string) []string {
+	if index := strings.IndexByte(line, '#'); index >= 0 {
+		line = strings.TrimSpace(line[:index])
+	}
+	if line == "" || strings.HasPrefix(line, "!") || strings.HasPrefix(line, "@@") {
+		return nil
+	}
+	if strings.Contains(line, "##") || strings.Contains(line, "#@#") || strings.HasPrefix(line, "/") {
+		return nil
+	}
+	fields := strings.Fields(line)
+	if len(fields) >= 2 {
+		if _, err := netip.ParseAddr(fields[0]); err == nil {
+			out := make([]string, 0, len(fields)-1)
+			for _, domain := range fields[1:] {
+				out = append(out, domain)
+			}
+			return out
+		}
+	}
+	value := strings.TrimSpace(line)
+	if index := strings.IndexByte(value, '$'); index >= 0 {
+		value = value[:index]
+	}
+	value = strings.TrimPrefix(value, "||")
+	value = strings.TrimPrefix(value, "|")
+	value = strings.TrimSuffix(value, "^")
+	value = strings.TrimSuffix(value, "|")
+	value = strings.TrimSpace(value)
+	if value == "" || strings.ContainsAny(value, "*|/") || strings.Contains(value, "^") {
+		return nil
+	}
+	return []string{value}
 }
 
 func (s *Service) downloadSubscription(ctx context.Context, sourceURL string) ([]byte, string, error) {

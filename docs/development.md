@@ -28,7 +28,11 @@
 - 迁移版本：v2 规则/查询 schema，v3 配置版本表，v4 订阅 `format/dat_code`，v5 优选 IP 表。`Store.Migrate` 支持 v1→v5 逐级迁移，并在启动时校验基线表/列。
 - `controller/internal/netredirect`：可选的 53 端口 nftables 重定向管理（独立 `mosdns_redirect` 表），由系统设置开关控制；需要 `CAP_NET_ADMIN` 和主机 `nft`。
 - 优选 IP 应用（`ippref`）：通过 `yaml.Node` 在现有 mosdns 配置中注入/替换 `ip_set` + `ip_pref_blackhole` 插件块，并确保 `forward_routes` 在 `dynamic_upstreams` 之后、`accept` 之前调用 hook；生成块必须放在 `forward_routes` 定义之前，否则 sequence 初始化时无法解析插件引用。应用走 controller 的配置版本/热重载链路，清除时写回空序列。
-- 监听端口变更：`config_manager` 新增 write-only `/write`（只写文件不热重载），controller 用它写入新的 `udp_server`/`tcp_server` 监听端口并提示重启；热重载链路继续拒绝监听变更。
+- 监听端口变更：`config_manager` 新增 write-only `/write`（只写文件不热重载），controller 用它写入新的 `udp_server`/`tcp_server` 监听端口并提示重启；热重载链路继续拒绝监听变更。WebUI「重启 mosdns」通过 `internal/systemctl` 执行 `systemctl restart mosdns`，二进制安装会写入 polkit 规则允许 `mosdns-controller` 用户仅管理该 unit。
+- 规则执行顺序：路由规则与路由订阅绑定共用唯一 priority；`validateRoutePriorityUnique` / `validateBinding` 在发布前检查冲突，前端也会自动推荐下一个可用值并阻止重复。
+- 首页统计：`Summary` 增加最近 60 秒 QPS，`Latency` 返回每小时拦截/缓存命中数，`Top("blocked_domains")` 提供拦截域名 Top10；前端概览页按 luci-app-mosdns 风格渲染卡片和 Top 列表。
+- 订阅文本解析兼容 hosts 与 Adblock 语法（`||domain^`、`@@` 例外跳过、`0.0.0.0 domain`），便于直接使用常见广告过滤源。
+- 审计：WebUI 已移除审计页面/接口调用，后端仍保留 `admin_audit_logs` 用于安全追踪。
 - 外部数据抓取（订阅、Cloudflare IP 段、GitHub DoH/hosts）统一限制为公网地址且仅允许 80/443 端口，防 SSRF；用户可配置的 URL 不会访问回环/私网/云元数据地址。
 
 ## 构建与测试

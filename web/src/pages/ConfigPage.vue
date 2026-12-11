@@ -6,6 +6,7 @@ import { api, type ApiError, type MosdnsConfigSchema, type MosdnsConfigSnapshot,
 import { notify } from '@/lib/notify'
 import { confirmAction } from '@/lib/dialog'
 import ConfigFieldEditor from '@/components/ConfigFieldEditor.vue'
+import DnsSettingsPanel from '@/components/DnsSettingsPanel.vue'
 
 type GlobalField = { key: string; label: string; hint?: string }
 type GlobalSection = { key: string; title: string; description: string; fields: GlobalField[] }
@@ -207,7 +208,7 @@ onMounted(load)
     <NAlert v-if="unavailable" type="warning" class="form-alert" :show-icon="true">{{ unavailable }}</NAlert>
     <NAlert v-if="restartNotice" type="error" class="form-alert" :show-icon="true">{{ restartNotice }}</NAlert>
     <NAlert type="info" class="form-alert" :show-icon="true">
-      当前使用 <strong>mosdns v5 配置格式</strong>（顶层 <code>log</code> / <code>api</code> / <code>include</code> / <code>plugins</code>）。本页只保留常用全局配置；插件参数请在「规则管理」「上游 DNS」「系统设置」中维护，避免重复配置。
+      当前使用 <strong>mosdns v5 配置格式</strong>。官方 v5 的顶层全局配置只有 <code>log</code>（level/file/production）、<code>api</code>（http）、<code>include</code> 和 <code>plugins</code> 四类；本页覆盖前三类，插件参数请到「规则管理」「上游 DNS」和本页下方 DNS 设置中维护，避免重复配置。
     </NAlert>
 
     <div v-if="snapshot" class="config-status-grid">
@@ -251,6 +252,8 @@ onMounted(load)
           </div>
         </NCard>
       </template>
+
+      <DnsSettingsPanel />
 
       <NCard size="small" title="配置版本历史（仅保留最近 10 条）" class="config-history">
         <div class="table-wrap">

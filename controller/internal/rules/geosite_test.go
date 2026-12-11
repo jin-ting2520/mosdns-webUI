@@ -91,6 +91,41 @@ func TestParseGeoSiteDATSelectsCodesAndMapsDomainTypes(t *testing.T) {
 	}
 }
 
+func TestParseTextSubscriptionHostsAndAdblock(t *testing.T) {
+	body := []byte(`# hosts and adblock mixed list
+127.0.0.1 ads.example.com tracker.example.com
+0.0.0.0 doubleclick.net
+||adservice.example^
+||ads.example.com^$third-party
+@@||allowed.example^
+example.org
+! adblock comment
+`)
+	patterns, err := parseTextSubscription(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ads.example.com", "tracker.example.com", "doubleclick.net", "adservice.example", "example.org"}
+	if len(patterns) != len(want) {
+		t.Fatalf("patterns = %v, want %v", patterns, want)
+	}
+	for _, expected := range want {
+		found := false
+		for _, pattern := range patterns {
+			if pattern == expected {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing %q in %v", expected, patterns)
+		}
+	}
+	if _, err := parseTextSubscription([]byte("not a domain\n")); err == nil {
+		t.Fatal("strict text list accepted an invalid line")
+	}
+}
+
 func TestCreateUploadDATSubscription(t *testing.T) {
 	service, _ := testService(t)
 	data := geositeListFixture(geositeEntryFixture("cn",

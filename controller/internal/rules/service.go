@@ -117,6 +117,9 @@ func (s *Service) Create(ctx context.Context, r Rule, adminID int64, requestID, 
 	if err := s.validateRouteWrite(ctx, []Rule{r}); err != nil {
 		return Version{}, err
 	}
+	if err := s.validateRoutePriorityUnique(ctx, []Rule{r}, 0); err != nil {
+		return Version{}, err
+	}
 	rules, err := s.allRules(ctx)
 	if err != nil {
 		return Version{}, err
@@ -144,6 +147,9 @@ func (s *Service) Update(ctx context.Context, id int64, patch Rule, adminID int6
 		return Version{}, err
 	}
 	if err := s.validateRouteWrite(ctx, []Rule{patch}); err != nil {
+		return Version{}, err
+	}
+	if err := s.validateRoutePriorityUnique(ctx, []Rule{patch}, id); err != nil {
 		return Version{}, err
 	}
 	found := false
@@ -314,6 +320,9 @@ func (s *Service) Import(ctx context.Context, incoming []Rule, adminID int64, re
 		return Version{}, err
 	}
 	if err := s.validateRouteWrite(ctx, incoming); err != nil {
+		return Version{}, err
+	}
+	if err := s.validateRoutePriorityUnique(ctx, incoming, 0); err != nil {
 		return Version{}, err
 	}
 	ids, err := s.reserveRuleIDs(ctx, len(incoming))
@@ -994,6 +1003,63 @@ func (s *Service) validateRouteWrite(ctx context.Context, rules []Rule) error {
 		expected = &value
 	}
 	return s.validateRouteTargets(ctx, rules, expected)
+}
+
+// validateRoutePriorityUnique enforces a unique execution order across manual
+// route rules and route-subscription bindings. Duplicate priorities would make
+// the generated config order depend on database IDs, which is not predictable.
+func (s *Service) validateRoutePriorityUnique(ctx context.Context, incoming []Rule, excludeRuleID int64) error {
+	used := make(map[int]string)
+	rows, err := s.store.DB().QueryContext(ctx, `SELECT priority,pattern FROM domain_rules WHERE category='route' AND action='upstream' AND id<>?`, excludeRuleID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var priority int
+		var pattern string
+		if err := rows.Scan(&priority, &pattern); err != nil {
+			rows.Close()
+			return err
+		}
+		used[priority] = "路由规则 " + pattern
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	subRows, err := s.store.DB().QueryContext(ctx, `SELECT b.priority,s.name FROM subscription_bindings b JOIN rule_subscriptions s ON s.id=b.subscription_id WHERE s.category='route' AND s.action='upstream'`)
+	if err != nil {
+		return err
+	}
+	for subRows.Next() {
+		var priority int
+		var name string
+		if err := subRows.Scan(&priority, &name); err != nil {
+			subRows.Close()
+			return err
+		}
+		used[priority] = "订阅源 " + name
+	}
+	if err := subRows.Err(); err != nil {
+		subRows.Close()
+		return err
+	}
+	subRows.Close()
+	seen := make(map[int]struct{}, len(incoming))
+	for _, rule := range incoming {
+		if rule.Category != "route" || rule.Action != "upstream" {
+			continue
+		}
+		if owner, exists := used[rule.Priority]; exists {
+			return fmt.Errorf("执行顺序 %d 已被%s使用；路由规则和订阅源的执行顺序必须唯一", rule.Priority, owner)
+		}
+		if _, exists := seen[rule.Priority]; exists {
+			return fmt.Errorf("本次提交中存在重复的执行顺序 %d；每条路由规则必须使用唯一值", rule.Priority)
+		}
+		seen[rule.Priority] = struct{}{}
+	}
+	return nil
 }
 
 func (s *Service) validateRouteTargets(ctx context.Context, rules []Rule, expected *uint64) error {

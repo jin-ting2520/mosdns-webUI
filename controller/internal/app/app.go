@@ -31,6 +31,7 @@ import (
 	"github.com/managed-dns/controller/internal/queryingest"
 	"github.com/managed-dns/controller/internal/rules"
 	"github.com/managed-dns/controller/internal/storage"
+	"github.com/managed-dns/controller/internal/systemctl"
 	"github.com/managed-dns/controller/internal/version"
 	"github.com/managed-dns/controller/internal/web"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -48,6 +49,7 @@ type App struct {
 	mosdnsConfig *mosdnsconfig.Service
 	ipPref  *ippref.Service
 	redirect *netredirect.Manager
+	systemctl *systemctl.Manager
 
 	maintenanceDone chan struct{}
 	maintenanceOnce sync.Once
@@ -75,7 +77,7 @@ func New(logger *slog.Logger, cfg config.Config, store *storage.Store, client mo
 	if configService != nil {
 		ipPrefConfig = configService
 	}
-	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), mosdnsConfig: configService, ipPref: ippref.New(store.DB(), rulesService, ipPrefConfig, logger), redirect: netredirect.New(logger), maintenanceDone: make(chan struct{})}
+	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), mosdnsConfig: configService, ipPref: ippref.New(store.DB(), rulesService, ipPrefConfig, logger), redirect: netredirect.New(logger), systemctl: systemctl.New(), maintenanceDone: make(chan struct{})}
 }
 
 func (a *App) PublicHandler() http.Handler {
@@ -119,6 +121,7 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Get("/queries/{eventID}/answer-ips", a.answerIPs)
 			protected.Get("/stats/summary", a.summary)
 			protected.Get("/stats/top-domains", a.statistics("domains"))
+			protected.Get("/stats/top-blocked-domains", a.statistics("blocked_domains"))
 			protected.Get("/stats/top-clients", a.statistics("clients"))
 			protected.Get("/stats/routes", a.statistics("routes"))
 			protected.Get("/stats/rcode", a.statistics("rcode"))
@@ -129,6 +132,7 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Patch("/devices/{id}", a.requireCSRF(a.updateDevice))
 			protected.Get("/system/status", a.systemStatus)
 			protected.Post("/system/cache/flush", a.requireCSRF(a.flushCaches))
+			protected.Post("/system/restart-mosdns", a.requireCSRF(a.restartMosdns))
 			protected.Get("/upstream-groups", a.upstreamGroups)
 			protected.Post("/upstream-groups", a.requireCSRF(a.createUpstreamGroup))
 			protected.Put("/upstream-groups/{id}", a.requireCSRF(a.updateUpstreamGroup))
@@ -706,6 +710,25 @@ func (a *App) systemStatus(w http.ResponseWriter, r *http.Request) {
 	// 日志队列只提供瞬时深度，不能影响 ingest worker 或 SQLite 写入。
 	writeData(w, r, 200, map[string]any{"controller": version.Info(), "controller_memory_rss_bytes": status.ControllerMemoryRSSBytes, "database": status.Database, "mosdns": status.Mosdns, "mosdns_error": status.MosdnsError, "audit": status.Audit, "audit_error": status.AuditError, "ingest_queue_depth": a.ingest.QueueDepth(), "ingest_persist_failures": persistFailures, "ingest_persist_dropped": persistDropped, "ingest_last_persist_error": lastPersistError, "last_successful_ingest_at": status.LastSuccessfulIngest, "last_retention_at": status.LastRetention})
 }
+func (a *App) restartMosdns(w http.ResponseWriter, r *http.Request) {
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	if err := a.systemctl.Restart(r.Context()); err != nil {
+		a.logger.Error("restart mosdns failed", "error", err)
+		if auditErr := a.ops.Audit(r.Context(), admin.ID, "restart", "mosdns", systemctl.MosdnsUnit, requestID(r), remoteIP(r), "failed", "RESTART_FAILED"); auditErr != nil {
+			a.logger.Error("audit restart mosdns", "error", auditErr)
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":      map[string]any{"code": "RESTART_FAILED", "message": err.Error()},
+			"request_id": r.Context().Value(requestIDKey),
+		})
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "restart", "mosdns", systemctl.MosdnsUnit, requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit restart mosdns", "error", auditErr)
+	}
+	writeData(w, r, http.StatusOK, map[string]any{"restarted": true, "unit": systemctl.MosdnsUnit})
+}
+
 func (a *App) flushCaches(w http.ResponseWriter, r *http.Request) {
 	admin := r.Context().Value(adminKey).(auth.Admin)
 	if err := a.ops.FlushCaches(r.Context(), admin.ID, requestID(r), remoteIP(r)); err != nil {

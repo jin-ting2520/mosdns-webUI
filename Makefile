@@ -117,13 +117,14 @@ binary-package: web-embed binary-package-no-web
 # 跳过 WebUI 构建的打包路径：用于已把 web/dist 同步到 go:embed 目录的 CI/离线构建。
 binary-package-no-web:
 	rm -rf $(BINARY_PACKAGE_DIR) $(BINARY_DEPLOY_DIR)/mosdns-manager-*.tar.gz
-	install -d $(BINARY_PACKAGE_DIR)/bin $(BINARY_PACKAGE_DIR)/etc/mosdns/rules $(BINARY_PACKAGE_DIR)/etc/controller $(BINARY_PACKAGE_DIR)/systemd
+	install -d $(BINARY_PACKAGE_DIR)/bin $(BINARY_PACKAGE_DIR)/etc/mosdns/rules $(BINARY_PACKAGE_DIR)/etc/controller $(BINARY_PACKAGE_DIR)/systemd $(BINARY_PACKAGE_DIR)/polkit
 	CGO_ENABLED=0 GOOS=$(BINARY_GOOS) GOARCH=$(BINARY_GOARCH) go -C mosdns build -trimpath -ldflags "$(MOSDNS_LDFLAGS)" -o ../$(BINARY_PACKAGE_DIR)/bin/mosdns .
 	CGO_ENABLED=0 GOOS=$(BINARY_GOOS) GOARCH=$(BINARY_GOARCH) go -C controller build -trimpath -ldflags "$(CONTROLLER_LDFLAGS)" -o ../$(BINARY_PACKAGE_DIR)/bin/controller ./cmd/controller
 	bash deploy/render-mosdns-config.sh binary $(BINARY_PACKAGE_DIR)/etc/mosdns/config.yaml
 	bash deploy/render-controller-config.sh binary $(BINARY_PACKAGE_DIR)/etc/controller/config.yaml
 	install -m 0644 $(BINARY_DEPLOY_DIR)/mosdns.service $(BINARY_PACKAGE_DIR)/systemd/mosdns.service
 	install -m 0644 $(BINARY_DEPLOY_DIR)/mosdns-controller.service $(BINARY_PACKAGE_DIR)/systemd/mosdns-controller.service
+	install -m 0644 $(BINARY_DEPLOY_DIR)/polkit/50-mosdns-controller.rules $(BINARY_PACKAGE_DIR)/polkit/50-mosdns-controller.rules
 	install -m 0755 $(BINARY_DEPLOY_DIR)/install.sh $(BINARY_PACKAGE_DIR)/install.sh
 	install -m 0644 $(BINARY_DEPLOY_DIR)/README.md $(BINARY_PACKAGE_DIR)/README.md
 	tar -C $(BINARY_DEPLOY_DIR) -czf $(BINARY_ARCHIVE) package

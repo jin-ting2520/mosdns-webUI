@@ -132,6 +132,7 @@ function schedulePoll() {
       selectedRun.value = await api.ipPrefRun(run.id)
       await refreshRuns()
       if (selectedRun.value.status === 'running') schedulePoll()
+      else applied.value = await api.ipPrefApplied()
     } catch {
       schedulePoll()
     }
@@ -225,7 +226,7 @@ onUnmounted(() => { if (pollTimer) window.clearTimeout(pollTimer) })
         <label v-if="activeKind === 'cloudflare'">下载测速数量<NInputNumber :value="profile.download_count" :min="0" :max="64" @update:value="(value) => updateProfile('download_count', value ?? 8)" /></label>
         <label>answer TTL（秒）<NInputNumber :value="profile.ttl" :min="1" :max="86400" @update:value="(value) => updateProfile('ttl', value ?? 300)" /></label>
         <label>规则优先级<NInputNumber :value="profile.priority" :min="0" :max="1000" @update:value="(value) => updateProfile('priority', value ?? 100)" /></label>
-        <label class="ip-switch"><NSwitch :value="profile.apply" @update:value="(value) => updateProfile('apply', value)" /> 刷新后自动发布 answer 规则（谨慎开启）</label>
+        <label class="ip-switch"><NSwitch :value="profile.apply" @update:value="(value) => updateProfile('apply', value)" /> 测速完成后自动写入 mosdns 配置（black_hole）</label>
       </div>
     </NCard>
 

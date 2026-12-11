@@ -755,6 +755,10 @@ func (s *Service) Summary(ctx context.Context) (map[string]any, error) {
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(query_count),0) FROM dns_stats_hourly_global WHERE hour_start_ms>=?`, time.Now().Add(-time.Hour).UnixMilli()).Scan(&lastHourCount); err != nil {
 		return nil, err
 	}
+	var recentQueries int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM dns_queries WHERE timestamp_unix_ms>=?`, time.Now().Add(-time.Minute).UnixMilli()).Scan(&recentQueries); err != nil {
+		return nil, err
+	}
 	p95, samples, err := s.latencyPercentile(ctx, from, 0.95)
 	if err != nil {
 		return nil, err
@@ -763,7 +767,7 @@ func (s *Service) Summary(ctx context.Context) (map[string]any, error) {
 	if count > 0 {
 		average = latencySum / count
 	}
-	return map[string]any{"query_count": count, "last_hour_query_count": lastHourCount, "average_latency_us": average, "p95_latency_us": p95, "p95_sample_count": samples, "max_latency_us": latencyMax, "error_count": errors, "processing_error_count": errors, "success_count": success, "negative_answer_count": negative, "policy_block_count": blocked, "cache_hit_count": cacheHits}, nil
+	return map[string]any{"query_count": count, "last_hour_query_count": lastHourCount, "recent_qps": float64(recentQueries) / 60, "average_latency_us": average, "p95_latency_us": p95, "p95_sample_count": samples, "max_latency_us": latencyMax, "error_count": errors, "processing_error_count": errors, "success_count": success, "negative_answer_count": negative, "policy_block_count": blocked, "cache_hit_count": cacheHits}, nil
 }
 
 func (s *Service) latencyPercentile(ctx context.Context, from int64, percentile float64) (int64, int64, error) {
@@ -802,22 +806,29 @@ func (s *Service) Top(ctx context.Context, kind string, limit int) ([]map[string
 	if limit <= 0 || limit > 100 {
 		limit = 10
 	}
-	table, column := "", ""
-	switch kind {
-	case "domains":
-		table, column = "dns_stats_hourly_domain", "qname"
-	case "clients":
-		table, column = "dns_stats_hourly_client", "client_ip"
-	case "routes":
-		table, column = "dns_stats_hourly_global", "route"
-	case "rcode":
-		table, column = "dns_stats_hourly_global", "rcode"
-	case "upstream_groups":
-		table, column = "dns_stats_hourly_upstream_group", "upstream_group_id"
-	default:
-		return nil, errors.New("invalid statistic")
+	from := time.Now().Add(-24 * time.Hour).UnixMilli()
+	var rows *sql.Rows
+	var err error
+	if kind == "blocked_domains" {
+		rows, err = s.db.QueryContext(ctx, `SELECT qname,SUM(query_count) FROM dns_stats_hourly_domain WHERE route='block' AND hour_start_ms>=? GROUP BY qname ORDER BY SUM(query_count) DESC LIMIT ?`, from, limit)
+	} else {
+		table, column := "", ""
+		switch kind {
+		case "domains":
+			table, column = "dns_stats_hourly_domain", "qname"
+		case "clients":
+			table, column = "dns_stats_hourly_client", "client_ip"
+		case "routes":
+			table, column = "dns_stats_hourly_global", "route"
+		case "rcode":
+			table, column = "dns_stats_hourly_global", "rcode"
+		case "upstream_groups":
+			table, column = "dns_stats_hourly_upstream_group", "upstream_group_id"
+		default:
+			return nil, errors.New("invalid statistic")
+		}
+		rows, err = s.db.QueryContext(ctx, fmt.Sprintf("SELECT %s,SUM(query_count) FROM %s WHERE hour_start_ms>=? GROUP BY %s ORDER BY SUM(query_count) DESC LIMIT ?", column, table, column), from, limit)
 	}
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf("SELECT %s,SUM(query_count) FROM %s WHERE hour_start_ms>=? GROUP BY %s ORDER BY SUM(query_count) DESC LIMIT ?", column, table, column), time.Now().Add(-24*time.Hour).UnixMilli(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -834,18 +845,22 @@ func (s *Service) Top(ctx context.Context, kind string, limit int) ([]map[string
 	return result, rows.Err()
 }
 func (s *Service) Latency(ctx context.Context) ([]map[string]any, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT hour_start_ms,SUM(query_count),SUM(latency_sum_us),MAX(latency_max_us) FROM dns_stats_hourly_global WHERE hour_start_ms>=? GROUP BY hour_start_ms ORDER BY hour_start_ms`, time.Now().Add(-24*time.Hour).UnixMilli())
+	rows, err := s.db.QueryContext(ctx, `SELECT hour_start_ms,SUM(query_count),SUM(latency_sum_us),MAX(latency_max_us),SUM(policy_block_count),SUM(cache_hit_count) FROM dns_stats_hourly_global WHERE hour_start_ms>=? GROUP BY hour_start_ms ORDER BY hour_start_ms`, time.Now().Add(-24*time.Hour).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []map[string]any{}
 	for rows.Next() {
-		var hour, count, sum, max int64
-		if err := rows.Scan(&hour, &count, &sum, &max); err != nil {
+		var hour, count, sum, max, blocked, cacheHits int64
+		if err := rows.Scan(&hour, &count, &sum, &max, &blocked, &cacheHits); err != nil {
 			return nil, err
 		}
-		out = append(out, map[string]any{"hour_start_ms": hour, "query_count": count, "average_latency_us": sum / count, "max_latency_us": max})
+		average := int64(0)
+		if count > 0 {
+			average = sum / count
+		}
+		out = append(out, map[string]any{"hour_start_ms": hour, "query_count": count, "average_latency_us": average, "max_latency_us": max, "policy_block_count": blocked, "cache_hit_count": cacheHits})
 	}
 	return out, rows.Err()
 }

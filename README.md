@@ -305,19 +305,23 @@ go -C mosdns test -v ./tests/integration
 
 ### mosdns 配置中心（WebUI「mosdns 配置」）
 
-- 配置格式为 **mosdns v5**：顶层 `log` / `api` / `include` / `plugins`，server 插件为 `udp_server`/`tcp_server` 等。页面只保留常用全局配置（日志、内部 API、include），字段同时显示中文说明和英文键名；插件参数请到「规则管理」「上游 DNS」「系统设置」维护，避免重复配置。
+- 配置格式为 **mosdns v5**：官方顶层全局配置只有 `log`（level/file/production）、`api`（http）、`include` 和 `plugins` 四类。页面只显示前三类全局配置（字段同时显示中文说明和英文键名），插件参数由规则/上游/DNS 设置页面维护。
+- 原「系统设置」中的 DNS 解析、缓存、否定缓存、地址族策略、并发保护、监听端口和 53 重定向已全部移动到本页；系统设置只保留查询日志/数据库维护。
 - **可视化表单**：根据运行中 mosdns 的 `config_manager/schema` 自动渲染全局配置项；需要完整配置时使用「高级：完整 YAML」模式（会保留全部 `plugins`）。
 - **校验与热重载**：应用前先由 mosdns 构建临时插件图校验，成功后原子写配置文件并热重载；reload 失败会自动回滚配置文件。DNS 监听不中断，旧插件图会在在途查询结束后关闭。
-- **监听变更需重启**：`udp_server`/`tcp_server`/`http_server`/`quic_server` 或 include 的监听地址变化会返回 409 `SERVER_RESTART_REQUIRED`，需重启 mosdns 进程。
+- **监听变更需重启**：`udp_server`/`tcp_server`/`http_server`/`quic_server` 或 include 的监听地址变化会返回 409 `SERVER_RESTART_REQUIRED`，需重启 mosdns 进程；页面提供「重启 mosdns」按钮（systemd 安装会配置 polkit 规则允许 controller 用户重启 mosdns.service）。
 - **版本历史**：每次应用保存配置版本（sha256/操作人/时间），支持一键回滚并热重载。controller 首次连接时会自动把运行中的配置登记为基线版本。
 - **权限**：二进制安装在 `/etc/mosdns-manager/mosdns`（目录 `0770 root:mosdns-manager`、配置 `0660`），mosdns 服务需要对配置文件有写权限；Compose 使用 `mosdns-config` 可写卷。
 
 ### 订阅源与 `.dat` 支持
 
-- 文本订阅：每行一个域名（支持 `#` 注释），上传 `.txt` 或填写 HTTP(S) URL。
-- V2Ray geosite `.dat`：上传 `.dat` 或填写 `.dat` URL；分类代码可从常用列表（`cn`、`geolocation-!cn`、`category-ads-all`、`google`、`github` 等）多选，也可手动输入列表外的代码。`Domain` 类型按后缀域名导入，`Full` 类型近似为后缀匹配；`Plain`/`Regex` 条目无法映射到 mosdns 域名集合，会被跳过。
+- 文本订阅：每行一个域名（支持 `#` 注释），上传 `.txt` 或填写 HTTP(S) URL；同时兼容 hosts（`0.0.0.0 domain`）和 Adblock（`||domain^`）格式，可直接使用常见广告过滤源。
+- V2Ray geosite `.dat`：上传 `.dat` 或从常用下载地址下拉框选择（Loyalsoldier / v2fly dlc.dat 等），也可自定义 URL；分类代码可从常用列表多选，或手动输入列表外的代码。
+- 黑名单/广告过滤：订阅地址提供常用广告过滤源下拉（anti-ad、StevenBlack hosts、AdGuard DNS filter 等），支持多选/自定义输入，一次可添加多个来源。
+- `Domain` 类型按后缀域名导入，`Full` 类型近似为后缀匹配；`Plain`/`Regex` 条目无法映射到 mosdns 域名集合，会被跳过。
 - `GeoIP.dat`（IP CIDR 类）暂不支持作为域名订阅源。
 - 规则版本只保留最近 10 条（active + 9 条历史），更早版本及其规则明细会自动清理。
+- **路由执行顺序**：路由规则与路由订阅源共用同一「执行顺序」，数值越小越先执行且必须唯一；未命中任何路由规则/订阅源的域名使用默认上游组。
 
 ### 优选 IP（WebUI「网络加速」）
 
@@ -332,9 +336,13 @@ go -C mosdns test -v ./tests/integration
 
 ### 系统设置：监听端口与 53 重定向
 
-- 「系统设置」新增 mosdns 监听端口（UDP/TCP 共用）与「53 端口重定向」开关。
-- 修改监听端口会通过 `config_manager` 的 write-only 接口写入配置，但**需要重启 mosdns 服务**才能生效（监听变更不支持热重载）。
-- 当 53 被 Clash/systemd-resolved 占用时，可开启重定向：controller 通过主机 `nftables` 创建 `mosdns_redirect` 表，把 53/UDP+TCP 重定向到配置的 mosdns 端口。二进制安装的 systemd 单元已授予 `CAP_NET_ADMIN` 并需要主机安装 `nftables`；关闭开关会删除该表。
+- DNS 解析、缓存、地址族、并发保护、监听端口与 53 重定向均已移动到「mosdns 配置」页；「系统设置」只保留查询日志保留天数、数据库上限和清空日志。
+- 修改监听端口会通过 `config_manager` 的 write-only 接口写入配置，但**需要重启 mosdns 服务**才能生效（监听变更不支持热重载）；页面提供「重启 mosdns」按钮。
+- 当 53 被 Clash/systemd-resolved 占用时，可开启重定向：controller 通过主机 `nftables` 创建 `mosdns_redirect` 表，把 53/UDP+TCP 重定向到配置的 mosdns 端口。二进制安装的 systemd 单元已授予 `CAP_NET_ADMIN`，并通过 polkit 规则允许 controller 用户重启 mosdns；关闭开关会删除该表。
+
+### 首页运行概览
+
+首页按 luci-app-mosdns 风格展示 DNS 查询总数（含实时 QPS/平均处理耗时）、拦截总数及占比、缓存命中及命中率、平均延迟，以及查询域名 Top 10、拦截域名 Top 10、活跃客户端 Top 10。审计页面已从 WebUI 移除，后端仍保留安全审计记录（不占用界面）。
 
 ### 优化默认 mosdns 配置
 

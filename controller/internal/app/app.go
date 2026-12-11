@@ -11,9 +11,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -39,18 +41,26 @@ type App struct {
 	rules   *rules.Service
 	ingest  *queryingest.Service
 	ops     *operations.Service
+
+	maintenanceDone chan struct{}
+	maintenanceOnce sync.Once
+	closeOnce       sync.Once
 }
 type contextKey string
 
 const requestIDKey contextKey = "request_id"
 const adminKey contextKey = "admin"
+const clientIPKey contextKey = "client_ip"
 
 func New(logger *slog.Logger, cfg config.Config, store *storage.Store, client mosdnsclient.Client, ingestToken string) *App {
 	service := auth.New(store, cfg.Web.SessionTTL)
 	limiter := auth.NewLoginLimiter()
 	ingest := queryingest.New(store.DB(), ingestToken, cfg.Storage.Path)
+	ingest.SetLogger(logger)
 	bindings := &coordination.UpstreamBindings{}
-	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rules.New(store, client, bindings), ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings)}
+	rulesService := rules.New(store, client, bindings)
+	rulesService.AllowPrivateSubscriptions = cfg.Rules.SubscriptionAllowPrivate
+	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), maintenanceDone: make(chan struct{})}
 }
 
 func (a *App) PublicHandler() http.Handler {
@@ -59,7 +69,6 @@ func (a *App) PublicHandler() http.Handler {
 	r.Get("/health/live", health)
 	r.Get("/health/ready", a.ready)
 	r.Get("/version", func(w http.ResponseWriter, r *http.Request) { writeData(w, r, http.StatusOK, version.Info()) })
-	r.Handle("/metrics", promhttp.Handler())
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Post("/auth/login", a.login)
 		api.Get("/auth/bootstrap", a.bootstrapStatus)
@@ -124,14 +133,45 @@ func (a *App) InternalHandler() http.Handler {
 	r.Use(a.middleware)
 	r.Get("/health/ready", a.ready)
 	r.Get("/internal/v1/health/ready", a.ready)
+	r.Handle("/metrics", promhttp.Handler())
 	r.Post("/internal/v1/query-events/batch", a.ingestEvents)
 	return r
 }
-func (a *App) Close()                                        { a.ingest.Close() }
+func (a *App) Close() {
+	a.closeOnce.Do(func() {
+		close(a.maintenanceDone)
+		a.ingest.Close()
+	})
+}
 func (a *App) Reconcile(ctx context.Context) (string, error) { return a.rules.Reconcile(ctx) }
 func (a *App) SyncSettings(ctx context.Context) error        { return a.ops.SyncSettings(ctx) }
-func (a *App) StartMaintenance()                             { a.ingest.StartMaintenance() }
-func (a *App) RefreshSubscriptions(ctx context.Context)      { a.rules.RefreshDue(ctx) }
+func (a *App) StartMaintenance() {
+	a.ingest.StartMaintenance()
+	a.maintenanceOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					a.purgeExpiredSessions()
+				case <-a.maintenanceDone:
+					return
+				}
+			}
+		}()
+	})
+}
+
+// purgeExpiredSessions 定期清理过期会话，避免 sessions 表只增不减。
+func (a *App) purgeExpiredSessions() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := a.auth.PurgeExpired(ctx); err != nil {
+		a.logger.Warn("purge expired sessions failed", "error", err)
+	}
+}
+func (a *App) RefreshSubscriptions(ctx context.Context)   { a.rules.RefreshDue(ctx) }
 
 func (a *App) ready(w http.ResponseWriter, r *http.Request) {
 	if err := a.store.DB().PingContext(r.Context()); err != nil {
@@ -614,8 +654,9 @@ func (a *App) updateDevice(w http.ResponseWriter, r *http.Request) {
 }
 func (a *App) systemStatus(w http.ResponseWriter, r *http.Request) {
 	status := a.ops.SystemStatus(r.Context())
+	persistFailures, persistDropped, lastPersistError := a.ingest.PersistHealth()
 	// 日志队列只提供瞬时深度，不能影响 ingest worker 或 SQLite 写入。
-	writeData(w, r, 200, map[string]any{"controller": version.Info(), "controller_memory_rss_bytes": status.ControllerMemoryRSSBytes, "database": status.Database, "mosdns": status.Mosdns, "mosdns_error": status.MosdnsError, "audit": status.Audit, "audit_error": status.AuditError, "ingest_queue_depth": a.ingest.QueueDepth(), "last_successful_ingest_at": status.LastSuccessfulIngest, "last_retention_at": status.LastRetention})
+	writeData(w, r, 200, map[string]any{"controller": version.Info(), "controller_memory_rss_bytes": status.ControllerMemoryRSSBytes, "database": status.Database, "mosdns": status.Mosdns, "mosdns_error": status.MosdnsError, "audit": status.Audit, "audit_error": status.AuditError, "ingest_queue_depth": a.ingest.QueueDepth(), "ingest_persist_failures": persistFailures, "ingest_persist_dropped": persistDropped, "ingest_last_persist_error": lastPersistError, "last_successful_ingest_at": status.LastSuccessfulIngest, "last_retention_at": status.LastRetention})
 }
 func (a *App) flushCaches(w http.ResponseWriter, r *http.Request) {
 	admin := r.Context().Value(adminKey).(auth.Admin)
@@ -1021,8 +1062,15 @@ func (a *App) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		id := newRequestID()
-		r = r.WithContext(context.WithValue(r.Context(), requestIDKey, id))
+		clientIP := a.resolveClientIP(r)
+		ctx := context.WithValue(r.Context(), requestIDKey, id)
+		ctx = context.WithValue(ctx, clientIPKey, clientIP)
+		r = r.WithContext(ctx)
+		setSecurityHeaders(w, r, a.config.Web.SecureCookie)
 		w.Header().Set("X-Request-ID", id)
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		r.Body = http.MaxBytesReader(w, r.Body, a.config.HTTP.MaxBodyBytes)
 		defer func() {
 			if recovered := recover(); recovered != nil {
@@ -1033,12 +1081,76 @@ func (a *App) middleware(next http.Handler) http.Handler {
 		if r.URL.Path == "/api/v1/queries/stream" {
 			next.ServeHTTP(w, r)
 		} else {
-			ctx, cancel := context.WithTimeout(r.Context(), a.config.HTTP.Timeout)
+			timeoutCtx, cancel := context.WithTimeout(r.Context(), a.config.HTTP.Timeout)
 			defer cancel()
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(timeoutCtx))
 		}
-		a.logger.Info("http request", "request_id", id, "method", r.Method, "path", r.URL.Path, "duration_ms", time.Since(started).Milliseconds())
+		a.logger.Info("http request", "request_id", id, "method", r.Method, "path", r.URL.Path, "client_ip", clientIP, "duration_ms", time.Since(started).Milliseconds())
 	})
+}
+
+// setSecurityHeaders 对管理面统一输出安全响应头；HSTS 仅在 HTTPS/安全 Cookie 模式开启，
+// 避免在纯 HTTP 局域网部署中下发无效的 HSTS。
+func setSecurityHeaders(w http.ResponseWriter, r *http.Request, secureCookie bool) {
+	header := w.Header()
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("X-Frame-Options", "DENY")
+	header.Set("Referrer-Policy", "no-referrer")
+	header.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+	header.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+	if secureCookie || r.TLS != nil {
+		header.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+	}
+}
+
+// resolveClientIP 在直连对端属于 trusted_proxies 时，从 X-Forwarded-For 右侧取第一个非可信地址；
+// 其他情况一律使用 TCP 对端地址，避免伪造头影响登录限流与审计。
+func (a *App) resolveClientIP(r *http.Request) string {
+	remote := remoteHost(r.RemoteAddr)
+	if len(a.config.Server.TrustedProxyPrefixes) == 0 {
+		return remote
+	}
+	remoteAddr, err := netip.ParseAddr(remote)
+	if err != nil || !a.trustedProxy(remoteAddr) {
+		return remote
+	}
+	hops := make([]string, 0, 4)
+	for _, header := range r.Header.Values("X-Forwarded-For") {
+		for _, part := range strings.Split(header, ",") {
+			hops = append(hops, strings.TrimSpace(part))
+		}
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop, parseErr := netip.ParseAddr(hops[i])
+		if parseErr != nil {
+			break
+		}
+		if !a.trustedProxy(hop) {
+			return hop.String()
+		}
+	}
+	return remote
+}
+func (a *App) trustedProxy(address netip.Addr) bool {
+	for _, prefix := range a.config.Server.TrustedProxyPrefixes {
+		if prefix.Contains(address) {
+			return true
+		}
+	}
+	return false
+}
+func remoteHost(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return strings.TrimSpace(remoteAddr)
+	}
+	return host
+}
+func remoteIP(r *http.Request) string {
+	if value, ok := r.Context().Value(clientIPKey).(string); ok && value != "" {
+		return value
+	}
+	return remoteHost(r.RemoteAddr)
 }
 func newRequestID() string {
 	bytes := make([]byte, 16)
@@ -1046,13 +1158,6 @@ func newRequestID() string {
 		return "unknown"
 	}
 	return hex.EncodeToString(bytes)
-}
-func remoteIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	return host
 }
 func writeData(w http.ResponseWriter, r *http.Request, status int, body any) {
 	writeJSON(w, status, map[string]any{"data": body, "request_id": r.Context().Value(requestIDKey)})

@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -109,7 +111,7 @@ func (s *Service) CreateURLSubscription(ctx context.Context, input SubscriptionI
 	if err := validateSubscriptionInput(input, "url"); err != nil {
 		return Subscription{}, Version{}, err
 	}
-	body, normalizedURL, err := downloadSubscription(ctx, input.SourceURL)
+	body, normalizedURL, err := s.downloadSubscription(ctx, input.SourceURL)
 	if err != nil {
 		return Subscription{}, Version{}, err
 	}
@@ -200,7 +202,7 @@ func (s *Service) RefreshSubscription(ctx context.Context, id int64, adminID int
 	if item.Kind != "url" {
 		return Subscription{}, nil, errors.New("uploaded subscriptions cannot be refreshed")
 	}
-	body, normalizedURL, err := downloadSubscription(ctx, item.SourceURL)
+	body, normalizedURL, err := s.downloadSubscription(ctx, item.SourceURL)
 	if err != nil {
 		return Subscription{}, nil, s.subscriptionFailure(ctx, item, err)
 	}
@@ -568,14 +570,14 @@ func parseSubscription(body []byte) ([]string, error) {
 	}
 	seen := map[string]bool{}
 	patterns := []string{}
-	for _, raw := range strings.Split(string(body), "\n") {
+	for lineNo, raw := range strings.Split(string(body), "\n") {
 		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		pattern, err := normalize(line, "domain")
 		if err != nil {
-			return nil, fmt.Errorf("invalid subscription domain %q: %w", line, err)
+			return nil, fmt.Errorf("invalid subscription domain at line %d: %w", lineNo+1, err)
 		}
 		if !seen[pattern] {
 			seen[pattern] = true
@@ -588,12 +590,38 @@ func parseSubscription(body []byte) ([]string, error) {
 	return patterns, nil
 }
 
-func downloadSubscription(ctx context.Context, sourceURL string) ([]byte, string, error) {
+func (s *Service) downloadSubscription(ctx context.Context, sourceURL string) ([]byte, string, error) {
 	parsed, err := url.ParseRequestURI(strings.TrimSpace(sourceURL))
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return nil, "", errors.New("subscription source_url must be an HTTP(S) URL")
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return nil, "", errors.New("subscription source_url must be an HTTP(S) URL without credentials")
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	transport := &http.Transport{
+		DialContext:           s.safeSubscriptionDialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		MaxResponseHeaderBytes: 64 << 10,
+		ForceAttemptHTTP2:     true,
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("subscription redirect limit exceeded")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return errors.New("unsupported subscription redirect scheme")
+			}
+			if req.URL.User != nil {
+				return errors.New("subscription redirect must not contain credentials")
+			}
+			if req.URL.Scheme == "http" && len(via) > 0 && via[len(via)-1].URL.Scheme == "https" {
+				return errors.New("subscription redirect downgraded to http")
+			}
+			return nil
+		},
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, "", err
@@ -617,6 +645,55 @@ func downloadSubscription(ctx context.Context, sourceURL string) ([]byte, string
 	return body, resp.Request.URL.String(), nil
 }
 
+// safeSubscriptionDialContext 在拨号前解析目标地址并拒绝回环/私网/链路本地/元数据地址，
+// 防止管理员可控的订阅 URL 变成访问 controller 内网服务的 SSRF 入口。
+func (s *Service) safeSubscriptionDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("split subscription address: %w", err)
+	}
+	if !s.AllowPrivateSubscriptions && port != "80" && port != "443" {
+		return nil, fmt.Errorf("subscription port %s is not allowed", port)
+	}
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve subscription host: %w", err)
+	}
+	var lastErr error
+	for _, addr := range addrs {
+		if !s.AllowPrivateSubscriptions && !isPublicSubscriptionAddr(addr) {
+			lastErr = fmt.Errorf("subscription host %s resolves to a blocked address", host)
+			continue
+		}
+		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		connection, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(addr.Unmap().String(), port))
+		if dialErr == nil {
+			return connection, nil
+		}
+		lastErr = dialErr
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("subscription host %s has no usable address", host)
+	}
+	return nil, lastErr
+}
+
+// isPublicSubscriptionAddr 判断地址是否可作为默认订阅源目标（非内网/回环/链路本地/保留段）。
+func isPublicSubscriptionAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsPrivate() {
+		return false
+	}
+	if addr.Is4() {
+		octets := addr.As4()
+		// 100.64.0.0/10 (CGNAT / 云主机内部地址段)
+		if octets[0] == 100 && octets[1]&0xC0 == 64 {
+			return false
+		}
+	}
+	return true
+}
+
 func checksum(value []byte) string {
 	sum := sha256.Sum256(value)
 	return "sha256:" + hex.EncodeToString(sum[:])
@@ -629,8 +706,9 @@ func sourceChecksum(ctx context.Context, s *Service, id int64) string {
 func subscriptionSource(id int64) string { return fmt.Sprintf("subscription:%d", id) }
 func truncateError(err error) string {
 	value := err.Error()
-	if len(value) > 500 {
-		return value[:500]
+	runes := []rune(value)
+	if len(runes) > 500 {
+		return string(runes[:500])
 	}
 	return value
 }

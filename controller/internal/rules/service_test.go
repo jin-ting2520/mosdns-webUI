@@ -125,7 +125,10 @@ func testService(t *testing.T) (*Service, *fakeMosdns) {
 		t.Fatal(err)
 	}
 	fake := new(fakeMosdns)
-	return New(store, fake), fake
+	service := New(store, fake)
+	// 测试环境使用 httptest（127.0.0.1），显式允许私网订阅源；生产默认拒绝。
+	service.AllowPrivateSubscriptions = true
+	return service, fake
 }
 func blockRule(pattern string) Rule {
 	return Rule{Category: "access", Action: "block", MatchType: "domain", Pattern: pattern, Priority: 100, Enabled: true}
@@ -245,9 +248,27 @@ func TestDeleteSubscriptionRemovesOnlyItsRules(t *testing.T) {
 func TestDownloadSubscriptionAcceptsHTTPSource(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("example.test\n")) }))
 	defer server.Close()
-	body, sourceURL, err := downloadSubscription(context.Background(), server.URL)
+	service, _ := testService(t)
+	body, sourceURL, err := service.downloadSubscription(context.Background(), server.URL)
 	if err != nil || string(body) != "example.test\n" || sourceURL != server.URL {
 		t.Fatalf("body=%q source_url=%q err=%v", body, sourceURL, err)
+	}
+}
+
+func TestDownloadSubscriptionRejectsPrivateAddressByDefault(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("example.test\n")) }))
+	defer server.Close()
+	service, _ := testService(t)
+	service.AllowPrivateSubscriptions = false
+	if _, _, err := service.downloadSubscription(context.Background(), server.URL); err == nil {
+		t.Fatal("loopback subscription URL was accepted with default settings")
+	}
+}
+
+func TestDownloadSubscriptionRejectsCredentialsInURL(t *testing.T) {
+	service, _ := testService(t)
+	if _, _, err := service.downloadSubscription(context.Background(), "https://user:pass@example.com/list.txt"); err == nil {
+		t.Fatal("subscription URL with userinfo was accepted")
 	}
 }
 

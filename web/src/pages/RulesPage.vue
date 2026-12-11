@@ -47,7 +47,41 @@ function selectTab(key: string) { active.value = key; ruleView.value = 'manual' 
 function preferredGroupID() { return groups.value.some((group) => group.enabled && group.id === defaultGroupID.value) ? defaultGroupID.value : enabledGroupOptions.value[0]?.value ?? '' }
 function resetDraft() { Object.assign(draft, { category: selected.value.category, action: selected.value.category === 'route' ? 'upstream' : selected.value.action, upstream_group_id: selected.value.category === 'route' ? preferredGroupID() : '', match_type: 'domain', pattern: '', priority: 100, source: 'manual', comment: '', enabled: true, ipv4_text: '', ipv6_text: '', ttl: 300 }); editing.value = null }
 function openCreate() { resetDraft(); showEditor.value = true }
-function openEdit(rule: Rule) { resetDraft(); editing.value = rule; Object.assign(draft, rule, { ipv4_text: (rule.ipv4_addresses ?? []).join('\n'), ipv6_text: (rule.ipv6_addresses ?? []).join('\n'), ttl: rule.ttl ?? 300 }); showEditor.value = true }
+function openEdit(rule: Rule) {
+  resetDraft()
+  editing.value = rule
+  Object.assign(draft, {
+    category: rule.category,
+    action: rule.action,
+    upstream_group_id: rule.upstream_group_id ?? '',
+    match_type: rule.match_type,
+    pattern: rule.pattern,
+    priority: rule.priority,
+    source: rule.source,
+    comment: rule.comment,
+    enabled: rule.enabled,
+    ipv4_text: (rule.ipv4_addresses ?? []).join('\n'),
+    ipv6_text: (rule.ipv6_addresses ?? []).join('\n'),
+    ttl: rule.ttl ?? 300,
+  })
+  showEditor.value = true
+}
+// 按类别构造请求体：ttl/地址字段只对 answer 规则有效，避免把草稿里的默认值泄漏给其它类别。
+function rulePayload(pattern: string): RuleInput {
+  const category = selected.value.category
+  return {
+    category,
+    action: selected.value.action,
+    match_type: draft.match_type,
+    pattern,
+    priority: draft.priority,
+    source: draft.source || 'manual',
+    comment: draft.comment,
+    enabled: draft.enabled,
+    ...(category === 'route' ? { upstream_group_id: draft.upstream_group_id, expected_upstream_registry_version: registryVersion.value } : {}),
+    ...(category === 'answer' ? { ipv4_addresses: addresses(draft.ipv4_text), ipv6_addresses: addresses(draft.ipv6_text), ttl: draft.ttl } : {}),
+  }
+}
 function addresses(value: string) { return value.split(/\s+/).map((item) => item.trim()).filter(Boolean) }
 function openSources() { Object.assign(sourceDraft, { url: '', refresh_minutes: 1440, upstream_group_id: preferredGroupID(), priority: 100 }); uploadFiles.value = []; showSourceEditor.value = true }
 function openBinding(source: RuleSubscription) { bindingTarget.value = source; Object.assign(bindingDraft, { upstream_group_id: source.binding?.upstream_group_id ?? preferredGroupID(), priority: source.binding?.priority ?? 100 }); showBindingEditor.value = true }
@@ -128,21 +162,13 @@ async function save() {
     const patterns = draftPatterns.value
     if (!patterns.length) throw new Error('请至少填写一个域名')
     if (selected.value.category === 'route' && !draft.upstream_group_id) throw new Error('请选择上游组')
-    const registryPrecondition = selected.value.category === 'route' ? { expected_upstream_registry_version: registryVersion.value } : {}
+    if (selected.value.category === 'answer' && !addresses(draft.ipv4_text).length && !addresses(draft.ipv6_text).length) throw new Error('请至少填写一个 IPv4 或 IPv6 地址')
     if (editing.value) {
       if (patterns.length !== 1) throw new Error('编辑规则时只能填写一个域名')
-		const { ipv4_text, ipv6_text, ...base } = draft
-		const ipv4 = addresses(ipv4_text); const ipv6 = addresses(ipv6_text)
-		const answerFields = selected.value.category === 'answer' ? { ipv4_addresses: ipv4, ipv6_addresses: ipv6, ttl: draft.ttl } : {}
-		if (selected.value.category === 'answer' && !ipv4.length && !ipv6.length) throw new Error('请至少填写一个 IPv4 或 IPv6 地址')
-		const published = await api.updateRule(editing.value.id, { ...base, ...answerFields, pattern: patterns[0]!, updated_at_ms: editing.value.updated_at_ms, ...registryPrecondition })
+      const published = await api.updateRule(editing.value.id, { ...rulePayload(patterns[0]!), updated_at_ms: editing.value.updated_at_ms })
       notify.success(`已发布版本 ${published.version}`)
     } else {
-		const { ipv4_text, ipv6_text, ...base } = draft
-		const ipv4 = addresses(ipv4_text); const ipv6 = addresses(ipv6_text)
-		const answerFields = selected.value.category === 'answer' ? { ipv4_addresses: ipv4, ipv6_addresses: ipv6, ttl: draft.ttl } : {}
-		if (selected.value.category === 'answer' && !ipv4.length && !ipv6.length) throw new Error('请至少填写一个 IPv4 或 IPv6 地址')
-		const entries: RuleInput[] = patterns.map((pattern) => ({ ...base, ...answerFields, pattern, ...registryPrecondition }))
+      const entries = patterns.map((pattern) => rulePayload(pattern))
       const published = entries.length === 1 ? await api.createRule(entries[0]!) : await api.importRules((await api.previewRuleImport(entries)).rules)
       notify.success(`已发布版本 ${published.version}`)
     }

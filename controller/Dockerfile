@@ -14,7 +14,7 @@ COPY --from=web-builder /web/dist ./internal/web/static
 ARG PROJECT_VERSION=dev
 ARG GIT_COMMIT=unknown
 ARG BUILD_TIME=unknown
-ARG MOSDNS_BASE=v5.3.4
+ARG MOSDNS_BASE=9cfb7ce
 ARG TARGETOS
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X github.com/managed-dns/controller/internal/version.ProjectVersion=${PROJECT_VERSION} -X github.com/managed-dns/controller/internal/version.GitCommit=${GIT_COMMIT} -X github.com/managed-dns/controller/internal/version.MosdnsBase=${MOSDNS_BASE} -X github.com/managed-dns/controller/internal/version.BuildTime=${BUILD_TIME}" -o /out/controller ./cmd/controller

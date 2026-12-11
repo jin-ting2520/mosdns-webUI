@@ -19,6 +19,9 @@ import (
 
 const CookieName = "mosdns_session"
 
+// sessionTouchInterval 限制 last_seen_at_ms 的写频率，避免每个已认证 GET 都触发一次写事务。
+const sessionTouchInterval = time.Minute
+
 var ErrInitialAdminExists = errors.New("an administrator already exists")
 var ErrAdminNotFound = errors.New("administrator not found")
 
@@ -141,7 +144,8 @@ func (s *Service) Session(ctx context.Context, token string) (Session, error) {
 	if err != nil {
 		return Session{}, err
 	}
-	_, _ = s.store.DB().ExecContext(ctx, `UPDATE sessions SET last_seen_at_ms=? WHERE token_hash=?`, time.Now().UnixMilli(), digest(token))
+	nowMS := time.Now().UnixMilli()
+	_, _ = s.store.DB().ExecContext(ctx, `UPDATE sessions SET last_seen_at_ms=? WHERE token_hash=? AND last_seen_at_ms<?`, nowMS, digest(token), nowMS-int64(sessionTouchInterval/time.Millisecond))
 	return session, nil
 }
 func (s *Service) VerifyCSRF(ctx context.Context, token, csrf string) bool {
@@ -172,6 +176,12 @@ func (s *Service) RefreshCSRF(ctx context.Context, token string) (string, error)
 }
 func (s *Service) Logout(ctx context.Context, token string) error {
 	_, err := s.store.DB().ExecContext(ctx, `DELETE FROM sessions WHERE token_hash=?`, digest(token))
+	return err
+}
+
+// PurgeExpired 清理全部过期会话；由控制面维护任务周期调用。
+func (s *Service) PurgeExpired(ctx context.Context) error {
+	_, err := s.store.DB().ExecContext(ctx, `DELETE FROM sessions WHERE expires_at_ms<=?`, time.Now().UnixMilli())
 	return err
 }
 func (s *Service) ChangePassword(ctx context.Context, adminID int64, currentPassword, nextPassword string) error {

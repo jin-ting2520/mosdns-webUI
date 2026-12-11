@@ -106,6 +106,9 @@ func passwordFromStdin() (string, error) {
 
 func serve(cfg config.Config, store *storage.Store, client mosdnsclient.Client, ingestToken string) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	if !cfg.Web.SecureCookie {
+		logger.Warn("secure_cookie is disabled; admin credentials and sessions are sent in plaintext unless a TLS reverse proxy terminates HTTPS")
+	}
 	application := app.New(logger, cfg, store, client, ingestToken)
 	defer application.Close()
 	// 对账失败不阻止服务启动：DNS 数据面会继续使用自己的最近快照。
@@ -118,8 +121,8 @@ func serve(cfg config.Config, store *storage.Store, client mosdnsclient.Client, 
 		logger.Warn("startup settings sync failed", "error", err)
 	}
 	application.StartMaintenance()
-	publicServer := &http.Server{Addr: cfg.Server.PublicListen, Handler: application.PublicHandler(), ReadHeaderTimeout: 5 * time.Second}
-	internalServer := &http.Server{Addr: cfg.Server.InternalListen, Handler: application.InternalHandler(), ReadHeaderTimeout: 5 * time.Second}
+	publicServer := &http.Server{Addr: cfg.Server.PublicListen, Handler: application.PublicHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
+	internalServer := &http.Server{Addr: cfg.Server.InternalListen, Handler: application.InternalHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 	errCh := make(chan error, 2)
 	go serveHTTP(logger, "public", publicServer, errCh)
 	go serveHTTP(logger, "internal", internalServer, errCh)

@@ -85,3 +85,32 @@ func TestLoginLimiterRemovesExpiredBlock(t *testing.T) {
 		t.Fatal("expired block was not removed")
 	}
 }
+
+func TestPurgeExpiredRemovesOnlyExpiredSessions(t *testing.T) {
+	service := testService(t)
+	ctx := context.Background()
+	if err := service.CreateAdmin(ctx, "admin", "old-password"); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := service.Login(ctx, "admin", "old-password", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	if _, err := service.store.DB().Exec(`INSERT INTO sessions(token_hash,admin_id,csrf_hash,created_at_ms,last_seen_at_ms,expires_at_ms) VALUES(?,?,?,?,?,?)`, digest("expired-token"), 1, digest("csrf"), now, now, now-1); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.PurgeExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var remaining int
+	if err := service.store.DB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token_hash=?`, digest("expired-token")).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Fatal("expired session was not purged")
+	}
+	if _, err := service.Session(ctx, token); err != nil {
+		t.Fatalf("active session was purged: %v", err)
+	}
+}

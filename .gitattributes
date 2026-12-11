@@ -1,0 +1,19 @@
+# Keep scripts and build metadata LF even on Windows checkouts: bash refuses CRLF
+# for `set -o pipefail`, and the same files are used by CI/Docker and systemd.
+* text=auto
+*.sh text eol=lf
+Makefile text eol=lf
+*.service text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.tmpl text eol=lf
+*.go text eol=lf
+*.sql text eol=lf
+*.json text eol=lf
+*.ts text eol=lf
+*.vue text eol=lf
+*.md text eol=lf
+.gitattributes -text
+*.patch -text
+patches/** -text
+mosdns/UPSTREAM_COMMIT -text

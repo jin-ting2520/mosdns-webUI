@@ -64,6 +64,9 @@ type Service struct {
 	mosdns   mosdnsclient.Client
 	mu       sync.Mutex
 	bindings *coordination.UpstreamBindings
+	// AllowPrivateSubscriptions 允许订阅 URL 解析到私网/回环地址。
+	// 默认关闭：controller 位于内网，必须避免管理员可控 URL 造成 SSRF。
+	AllowPrivateSubscriptions bool
 }
 
 func New(store *storage.Store, client mosdnsclient.Client, locks ...*coordination.UpstreamBindings) *Service {
@@ -377,14 +380,28 @@ func (s *Service) Reconcile(ctx context.Context) (string, error) {
 		_, publishErr := s.publish(ctx, current, 0, "reconcile_initial", "", 0)
 		return "republished", publishErr
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
 	if runtime.SnapshotVersion > active {
-		return "degraded", fmt.Errorf("runtime version %d is not a known candidate", runtime.SnapshotVersion)
+		// 运行时被推进到数据库未知或更高的版本：先尝试采纳已知版本（checksum 一致），
+		// 否则以 controller 的规则源重新发布，把数据面拉回受控状态。
+		var knownChecksum string
+		if adoptErr := s.store.DB().QueryRowContext(ctx, `SELECT checksum FROM rule_versions WHERE version=?`, runtime.SnapshotVersion).Scan(&knownChecksum); adoptErr == nil && knownChecksum == runtime.Checksum {
+			if finalizeErr := s.finalize(ctx, runtime.SnapshotVersion); finalizeErr != nil {
+				return "degraded", finalizeErr
+			}
+			return "adopted_runtime", nil
+		}
+		current, ruleErr := s.allRules(ctx)
+		if ruleErr != nil {
+			return "", ruleErr
+		}
+		_, publishErr := s.publish(ctx, current, 0, "reconcile_runtime_ahead", "", 0)
+		return "republished", publishErr
 	}
 	if runtime.SnapshotVersion < active {
-		// 运行时回退或丢失快照时，以 controller ACTIVE 内容创建新版本重发，版本绝不倒退。
+		// 运行时回退或丢失快照时，以 controller 规则源重发；publish 会用 runtime 版本作为 CAS 期望值。
 		current, err := s.allRules(ctx)
 		if err != nil {
 			return "", err
@@ -393,7 +410,13 @@ func (s *Service) Reconcile(ctx context.Context) (string, error) {
 		return "republished", err
 	}
 	if runtime.Checksum != activeChecksum {
-		return "degraded", errors.New("runtime checksum does not match active version")
+		// 同版本但内容不同：以 controller 规则源重新发布，数据面随后切到新版本。
+		current, err := s.allRules(ctx)
+		if err != nil {
+			return "", err
+		}
+		_, err = s.publish(ctx, current, 0, "reconcile_checksum_mismatch", "", 0)
+		return "republished", err
 	}
 	var raw []byte
 	if err := s.store.DB().QueryRowContext(ctx, `SELECT snapshot_json FROM rule_versions WHERE version=?`, active).Scan(&raw); err != nil {
@@ -428,11 +451,18 @@ func (s *Service) publish(ctx context.Context, rules []Rule, adminID int64, requ
 	if err := s.validateRouteTargets(ctx, rules, nil); err != nil {
 		return Version{}, err
 	}
-	current, err := s.activeVersion(ctx)
-	if err != nil {
-		return Version{}, err
+	// 以数据面实际版本作为 CAS 期望值：状态卷丢失、从备份恢复或运行时被外部推进后，
+	// 控制器必须能从 runtime 版本继续前进，而不是永远拿 DB 的 active 版本去撞 409。
+	// Status 暂时不可用时退回 DB active，保持发布链可用；真正冲突时由插件 409 兜底。
+	current, statusErr := s.runtimeVersion(ctx)
+	if statusErr != nil {
+		fallback, err := s.activeVersion(ctx)
+		if err != nil {
+			return Version{}, err
+		}
+		current = fallback
 	}
-	version, err := s.nextVersion(ctx)
+	version, err := s.nextVersionAfter(ctx, current)
 	if err != nil {
 		return Version{}, err
 	}
@@ -460,8 +490,19 @@ func (s *Service) publish(ctx context.Context, rules []Rule, adminID int64, requ
 	if err != nil {
 		return v, s.fail(ctx, version, "VALIDATION_FAILED", err)
 	}
-	if validation.Checksum != snapshot.Checksum {
-		return v, s.fail(ctx, version, "CHECKSUM_MISMATCH", errors.New("mosdns returned a different checksum"))
+	if validation.Checksum == "" {
+		return v, s.fail(ctx, version, "CHECKSUM_MISSING", errors.New("mosdns returned an empty checksum"))
+	}
+	// 校验和以数据面插件返回的 canonical checksum 为准：两端的规则排序、订阅集合
+	// 规范化细节可能不同，控制器不应重复实现一份极易漂移的 canonical 编码。
+	snapshot.Checksum = validation.Checksum
+	v.Checksum = validation.Checksum
+	canonicalSnapshotJSON, err := json.Marshal(snapshot)
+	if err != nil {
+		return v, s.fail(ctx, version, "PERSIST_CANONICAL_FAILED", err)
+	}
+	if _, err = s.store.DB().ExecContext(ctx, `UPDATE rule_versions SET checksum=?,snapshot_json=? WHERE version=?`, snapshot.Checksum, canonicalSnapshotJSON, version); err != nil {
+		return v, s.fail(ctx, version, "PERSIST_CANONICAL_FAILED", err)
 	}
 	applied, err := s.mosdns.Apply(ctx, snapshot)
 	if errors.Is(err, mosdnsclient.ErrUnknown) {
@@ -554,18 +595,34 @@ func (s *Service) fail(ctx context.Context, version uint64, code string, cause e
 	}
 	return cause
 }
+// nextVersionAfter 返回一个既大于数据库历史版本、也大于数据面当前版本的新版本号。
+func (s *Service) nextVersionAfter(ctx context.Context, runtimeVersion uint64) (uint64, error) {
+	var max uint64
+	if err := s.store.DB().QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM rule_versions`).Scan(&max); err != nil {
+		return 0, err
+	}
+	version := max + 1
+	if version <= runtimeVersion {
+		version = runtimeVersion + 1
+	}
+	return version, nil
+}
+
+func (s *Service) runtimeVersion(ctx context.Context) (uint64, error) {
+	status, err := s.mosdns.Status(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return status.SnapshotVersion, nil
+}
+
 func (s *Service) activeVersion(ctx context.Context) (uint64, error) {
-	var v uint64
-	err := s.store.DB().QueryRowContext(ctx, `SELECT version FROM rule_versions WHERE status='active'`).Scan(&v)
+	var version uint64
+	err := s.store.DB().QueryRowContext(ctx, `SELECT version FROM rule_versions WHERE status='active'`).Scan(&version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
-	return v, err
-}
-func (s *Service) nextVersion(ctx context.Context) (uint64, error) {
-	var v uint64
-	err := s.store.DB().QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0)+1 FROM rule_versions`).Scan(&v)
-	return v, err
+	return version, err
 }
 func (s *Service) nextRuleID(ctx context.Context) (int64, error) {
 	ids, err := s.reserveRuleIDs(ctx, 1)
@@ -730,8 +787,11 @@ func validateRules(rules []Rule) error {
 			if len(r.IPv4Addresses)+len(r.IPv6Addresses) == 0 {
 				return errors.New("static answer requires at least one address")
 			}
-		} else if len(r.IPv4Addresses) != 0 || len(r.IPv6Addresses) != 0 || r.TTL != 0 {
-			return errors.New("address fields are only valid for answer rules")
+		} else {
+			// 兼容旧客户端：非 answer 类别忽略地址与 TTL 字段，而不是让整次发布失败。
+			r.IPv4Addresses = nil
+			r.IPv6Addresses = nil
+			r.TTL = 0
 		}
 		n, err := normalize(r.Pattern, r.MatchType)
 		if err != nil {

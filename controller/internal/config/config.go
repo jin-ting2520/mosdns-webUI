@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -19,6 +20,8 @@ type Config struct {
 		PublicListen   string   `yaml:"public_listen"`
 		InternalListen string   `yaml:"internal_listen"`
 		TrustedProxies []string `yaml:"trusted_proxies"`
+		// TrustedProxyPrefixes 由 TrustedProxies 解析得到，运行时用于解析 X-Forwarded-For。
+		TrustedProxyPrefixes []netip.Prefix `yaml:"-"`
 	} `yaml:"server"`
 	Storage struct {
 		Path string `yaml:"path"`
@@ -37,6 +40,11 @@ type Config struct {
 		Timeout      time.Duration `yaml:"-"`
 		TimeoutRaw   string        `yaml:"timeout"`
 	} `yaml:"http"`
+	Rules struct {
+		// SubscriptionAllowPrivate 允许订阅 URL 解析到 RFC1918/回环地址。
+		// 默认 false：防止管理员可控 URL 把 controller 变成内网探测/云元数据访问跳板。
+		SubscriptionAllowPrivate bool `yaml:"subscription_allow_private"`
+	} `yaml:"rules"`
 }
 
 func Default() Config {
@@ -123,6 +131,12 @@ func (c *Config) Validate() error {
 	if err != nil || parsedURL.Scheme == "" || parsedURL.Host == "" {
 		return errors.New("mosdns.base_url must be an absolute URL")
 	}
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return errors.New("mosdns.base_url must use http or https")
+	}
+	if err := c.parseTrustedProxies(); err != nil {
+		return err
+	}
 	if c.Web.SessionTTL, err = time.ParseDuration(c.Web.SessionTTLRaw); err != nil || c.Web.SessionTTL <= 0 {
 		return errors.New("web.session_ttl must be a positive duration")
 	}
@@ -132,5 +146,27 @@ func (c *Config) Validate() error {
 	if c.HTTP.MaxBodyBytes <= 0 || c.HTTP.MaxBodyBytes > 64<<20 {
 		return errors.New("http.max_body_bytes must be between 1 and 67108864")
 	}
+	return nil
+}
+
+// parseTrustedProxies 把配置中的 CIDR/单 IP 解析为运行期前缀集合。
+func (c *Config) parseTrustedProxies() error {
+	prefixes := make([]netip.Prefix, 0, len(c.Server.TrustedProxies))
+	for _, raw := range c.Server.TrustedProxies {
+		value := strings.TrimSpace(raw)
+		if value == "" {
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(value); err == nil {
+			prefixes = append(prefixes, prefix.Masked())
+			continue
+		}
+		address, err := netip.ParseAddr(value)
+		if err != nil {
+			return fmt.Errorf("server.trusted_proxies: invalid CIDR or IP %q", raw)
+		}
+		prefixes = append(prefixes, netip.PrefixFrom(address, address.BitLen()))
+	}
+	c.Server.TrustedProxyPrefixes = prefixes
 	return nil
 }

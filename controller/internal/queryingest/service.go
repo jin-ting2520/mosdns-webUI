@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"strconv"
@@ -148,6 +149,7 @@ func (s Subscriber) Close() {
 
 type metrics struct {
 	received, rejected, queueFull, written, sseDropped prometheus.Counter
+	persistFailures, persistDropped                    prometheus.Counter
 	queue                                              prometheus.Gauge
 	subscribers                                        prometheus.Gauge
 }
@@ -164,6 +166,10 @@ type Service struct {
 	answerDiagnostics      map[string]AnswerDiagnostics
 	answerDiagnosticsOrder []string
 	metrics                metrics
+	logger                 *slog.Logger
+	persistFailures        atomic.Int64
+	persistDropped         atomic.Int64
+	lastPersistError       atomic.Value // string
 	dbPath                 string
 	retentionDays          atomic.Int64
 	databaseMaxBytes       atomic.Int64
@@ -172,13 +178,26 @@ type Service struct {
 }
 
 func New(db *sql.DB, token string, dbPath string) *Service {
-	s := &Service{db: db, token: []byte(token), dbPath: dbPath, queue: make(chan Event, queueCapacity), done: make(chan struct{}), subscribers: make(map[uint64]subscription), answerDiagnostics: make(map[string]AnswerDiagnostics), answerDiagnosticsOrder: make([]string, 0, maxAnswerDiagnostics)}
+	s := &Service{db: db, token: []byte(token), dbPath: dbPath, logger: slog.Default(), queue: make(chan Event, queueCapacity), done: make(chan struct{}), subscribers: make(map[uint64]subscription), answerDiagnostics: make(map[string]AnswerDiagnostics), answerDiagnosticsOrder: make([]string, 0, maxAnswerDiagnostics)}
 	s.retentionDays.Store(7)
 	s.databaseMaxBytes.Store(int64(defaultDatabaseMaxGiB) << 30)
 	s.metrics = newMetrics()
 	s.wg.Add(1)
 	go s.writer()
 	return s
+}
+
+// SetLogger 允许控制面把结构化日志注入 ingest writer 的失败路径。
+func (s *Service) SetLogger(logger *slog.Logger) {
+	if logger != nil {
+		s.logger = logger
+	}
+}
+
+// PersistHealth 返回持久化失败/丢弃统计与最近一次错误，供系统状态页展示。
+func (s *Service) PersistHealth() (failures, dropped int64, lastError string) {
+	lastError, _ = s.lastPersistError.Load().(string)
+	return s.persistFailures.Load(), s.persistDropped.Load(), lastError
 }
 
 // StartMaintenance begins retention after persisted settings have been loaded.
@@ -200,7 +219,7 @@ func newMetrics() metrics {
 		_ = prometheus.Register(g)
 		return g
 	}
-	return metrics{received: newCounter("controller_query_ingest_received_total", "Accepted query events."), rejected: newCounter("controller_query_ingest_rejected_total", "Rejected query batches."), queueFull: newCounter("controller_query_ingest_queue_full_total", "Batches rejected because the queue was full."), written: newCounter("controller_query_ingest_written_total", "New query events committed."), sseDropped: newCounter("controller_sse_slow_clients_total", "SSE clients disconnected for being slow."), queue: newGauge("controller_query_ingest_queue_size", "Queued query events."), subscribers: newGauge("controller_sse_subscribers", "Connected query SSE subscribers.")}
+	return metrics{received: newCounter("controller_query_ingest_received_total", "Accepted query events."), rejected: newCounter("controller_query_ingest_rejected_total", "Rejected query batches."), queueFull: newCounter("controller_query_ingest_queue_full_total", "Batches rejected because the queue was full."), written: newCounter("controller_query_ingest_written_total", "New query events committed."), sseDropped: newCounter("controller_sse_slow_clients_total", "SSE clients disconnected for being slow."), persistFailures: newCounter("controller_query_ingest_persist_failures_total", "Failed attempts to persist query events."), persistDropped: newCounter("controller_query_ingest_persist_dropped_total", "Query events dropped after repeated persistence failures."), queue: newGauge("controller_query_ingest_queue_size", "Queued query events."), subscribers: newGauge("controller_sse_subscribers", "Connected query SSE subscribers.")}
 }
 
 func (s *Service) Authorized(header string) bool {
@@ -297,6 +316,8 @@ func validateEvent(e Event) error {
 	return nil
 }
 
+const persistMaxAttempts = 3
+
 func (s *Service) writer() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(batchInterval)
@@ -306,11 +327,29 @@ func (s *Service) writer() {
 		if len(events) == 0 {
 			return
 		}
-		committed, err := s.persist(context.Background(), events)
-		if err == nil {
-			s.publish(committed)
+		for attempt := 1; attempt <= persistMaxAttempts; attempt++ {
+			committed, err := s.persist(context.Background(), events)
+			if err == nil {
+				s.publish(committed)
+				events = events[:0]
+				return
+			}
+			s.persistFailures.Add(1)
+			s.metrics.persistFailures.Inc()
+			s.lastPersistError.Store(err.Error())
+			s.logger.Error("query ingest persist failed", "attempt", attempt, "events", len(events), "error", err)
+			if attempt == persistMaxAttempts {
+				// 反复失败时保留系统可用性：丢弃本批并计数/告警，避免队列永久卡死。
+				s.persistDropped.Add(int64(len(events)))
+				s.metrics.persistDropped.Add(float64(len(events)))
+				events = events[:0]
+				return
+			}
+			select {
+			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+			case <-s.done:
+			}
 		}
-		events = events[:0]
 	}
 	for {
 		select {
@@ -376,9 +415,32 @@ func (s *Service) persist(ctx context.Context, events []Event) ([]StoredEvent, e
 		return nil, err
 	}
 	s.cacheAnswerDiagnostics(inserted)
-	for i := range stored {
-		// Live events use the same display name preference as paged query results.
-		_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(display_name,''),hostname,'') FROM devices WHERE ip=?`, stored[i].ClientIP).Scan(&stored[i].DeviceName)
+	if len(stored) > 0 {
+		// 一次批量查询设备展示名，替代逐事件 N+1 查询；列表读取路径也用同一 JOIN 语义。
+		seen := make(map[string]struct{}, len(stored))
+		addresses := make([]any, 0, len(stored))
+		placeholders := make([]string, 0, len(stored))
+		for i := range stored {
+			if _, exists := seen[stored[i].ClientIP]; exists {
+				continue
+			}
+			seen[stored[i].ClientIP] = struct{}{}
+			addresses = append(addresses, stored[i].ClientIP)
+			placeholders = append(placeholders, "?")
+		}
+		names := make(map[string]string, len(addresses))
+		if rows, queryErr := s.db.QueryContext(ctx, `SELECT ip,COALESCE(NULLIF(display_name,''),hostname,'') FROM devices WHERE ip IN (`+strings.Join(placeholders, ",")+`)`, addresses...); queryErr == nil {
+			for rows.Next() {
+				var ip, name string
+				if rows.Scan(&ip, &name) == nil {
+					names[ip] = name
+				}
+			}
+			_ = rows.Close()
+		}
+		for i := range stored {
+			stored[i].DeviceName = names[stored[i].ClientIP]
+		}
 	}
 	s.metrics.written.Add(float64(len(stored)))
 	return stored, nil

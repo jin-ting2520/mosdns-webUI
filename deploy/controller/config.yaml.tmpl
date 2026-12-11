@@ -3,7 +3,7 @@ server:
   # 管理 WebUI/API 与仅供 mosdns ingest 使用的内部监听地址。
   public_listen: "${CONTROLLER_PUBLIC_LISTEN}"
   internal_listen: "${CONTROLLER_INTERNAL_LISTEN}"
-  # 仅在反向代理部署时填写可信代理 CIDR。
+  # 仅在反向代理部署时填写可信代理 CIDR，例如 "10.0.0.0/8" 或 "127.0.0.1/32"。
   trusted_proxies: []
 
 storage:
@@ -14,6 +14,11 @@ mosdns:
   # mosdns 内部插件 API 地址及共享 Bearer token 文件。
   base_url: "${CONTROLLER_MOSDNS_BASE_URL}"
   token_file: "${CONTROLLER_MOSDNS_TOKEN_FILE}"
+
+rules:
+  # 是否允许订阅 URL 解析到私网/回环地址（默认 false，防止 SSRF）。
+  # 家庭内网订阅源确实位于内网时再显式打开。
+  subscription_allow_private: false
 
 web:
   # HTTPS 反向代理或 TLS 直连时应设为 true。

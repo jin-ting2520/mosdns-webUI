@@ -366,7 +366,7 @@ onMounted(load)
 
 <template>
   <section class="page">
-    <header class="page-heading"><div><p class="eyebrow">动态策略</p><h1>规则管理</h1></div></header>
+    <header class="page-heading"><div><p class="eyebrow">动态策略</p><h1>规则管理</h1></div></header>`r`n    <NAlert type="info" class="form-alert" :show-icon="true">优先级只在同一匹配维度内比较：白名单/黑名单共享访问类别，自定义解析、不记录、路由各自独立；只有路由规则与路由订阅源需要共享唯一「执行顺序」。四类规则由 dynamic_rule_engine 同时匹配并按固定流程执行（block → 自定义解析 → 地址族/转发 → 日志标记），因此不需要跨类别全局唯一；Cloudflare/GitHub 优选 IP 属于 forward_routes 的 ip_set/black_hole hook，也不参与此优先级。</NAlert>
     <nav class="rule-tabs"><button v-for="tab in tabs" :key="tab.key" :class="{ active: active === tab.key }" @click="selectTab(tab.key)">{{ tab.label }} <small>{{ tabRuleCount(tab.category, tab.action).toLocaleString() }}</small></button></nav>
     <NAlert v-if="selected.category === 'route'" type="info" class="form-alert" :show-icon="true">
       当前没有命中任何路由规则或订阅源的域名，统一使用默认上游组 <strong>{{ groupName(defaultGroupID) }}</strong>。命中手工路由规则优先于订阅源；两者共用同一「执行顺序」，数值越小越先执行且必须唯一。缓存按上游组隔离，切换路由组不会复用其他组的缓存。

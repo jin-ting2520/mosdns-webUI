@@ -321,7 +321,7 @@ go -C mosdns test -v ./tests/integration
 - 本地 GeoSet 订阅在数据库更新后会自动用新数据刷新并重新发布；文本 URL 订阅也会在数据库更新后触发一次刷新。
 - `GeoIP.dat` 保存在数据库更新页，可用于查看/后续 IP 分流扩展；当前域名规则引擎不直接消费 GeoIP CIDR。
 - 规则版本只保留最近 10 条（active + 9 条历史），更早版本及其规则明细会自动清理。
-- **路由执行顺序**：路由规则与路由订阅源共用同一「执行顺序」，数值越小越先执行且必须唯一；未命中任何路由规则或订阅源的域名使用默认上游组。
+- **优先级作用域**：规则匹配分为 access（白名单/黑名单）、answer（自定义解析）、logging（不记录）、route（路由）四个独立维度，dynamic_rule_engine 每类分别匹配后再按固定流程执行；优先级只在同一维度内比较，**不需要跨类别全局唯一**。只有路由规则与路由订阅源共享同一执行顺序且必须唯一；白名单在黑名单同优先级时优先。Cloudflare/GitHub 优选 IP 属于 forward_routes 的 ip_set/black_hole，不参与规则优先级。
 
 ### 数据库更新（WebUI「数据库更新」）
 
@@ -340,8 +340,8 @@ go -C mosdns test -v ./tests/integration
 
 ### 优选 IP（WebUI「网络加速」）
 
-- **Cloudflare**：抓取 Cloudflare 官方 `ips-v4`/`ips-v6` 段并随机抽样，TCP 连接测延迟/丢包，按延迟排序后对候选做固定 IP + SNI 的下载带宽测速，输出低延迟高带宽 IP。
-- **GitHub hosts**：通过可配置 DoH 端点解析 GitHub 域名（A/AAAA），可选自定义 hosts 数据源；对每个候选 IP 做 TCP 测速和 **TLS 证书校验**（SNI=域名），每个域名选择最快 IP。
+- **Cloudflare**：每次运行自动抓取 Cloudflare 官方 `ips-v4`/`ips-v6` 最新网段并随机抽样，TCP 连接测延迟/丢包，按延迟排序后对候选做固定 IP + SNI 的下载带宽测速，输出低延迟高带宽 IP。应用时使用 `ip_set + black_hole` 按**响应 IP** 匹配，自动覆盖所有解析到 Cloudflare 网段的域名，无需维护域名列表。
+- **GitHub hosts**：通过可配置 DoH 端点解析 GitHub 域名（A/AAAA），可选自定义 hosts 数据源；对每个候选 IP 做 TCP 测速和 **TLS 证书校验**（SNI=域名），每个域名选择最快 IP；应用时按 `qname full:` 精确匹配域名。\n- **black_hole 与 answer 规则**：当前统一使用 `black_hole`（返回 TTL=300 的静态 A/AAAA），一个 hook 同时处理 Cloudflare 响应 IP 和 GitHub 域名，配置简单且能覆盖 Cloudflare 全域。旧 answer 静态规则可配置 TTL/优先级且能在规则页看到，但只能命中明确域名，无法按响应 IP 覆盖所有 Cloudflare 域名；因此 Cloudflare 必须用 black_hole，GitHub 两种都可行，本项目保留 black_hole 统一实现。
 - 结果可查看、导出 CSV/hosts/JSON。点击「应用 black_hole 规则」后，controller 会把优选结果写入 mosdns 配置并热重载：
   - Cloudflare：生成 `ip_pref_cf_set`（`ip_set`，Cloudflare 官方网段）+ `ip_pref_blackhole` 序列，响应 IP 命中 Cloudflare 网段时改写为优选 IP；
   - GitHub：按 `qname full:<域名>` 匹配，命中后改写为对应域名的优选 IP；

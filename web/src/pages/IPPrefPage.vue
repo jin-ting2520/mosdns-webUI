@@ -19,7 +19,7 @@ const selectedRun = ref<IPPrefRun | null>(null)
 let pollTimer: number | undefined
 
 const kindMeta = {
-  cloudflare: { label: 'Cloudflare 优选 IP', source: 'ip-pref:cloudflare', hint: '从 Cloudflare 官方 IP 段抽样测速，下载测速后选出低延迟高带宽 IP；应用时通过 ip_set + black_hole 改写响应 IP。' },
+  cloudflare: { label: 'Cloudflare 优选 IP', source: 'ip-pref:cloudflare', hint: '从 Cloudflare 官方 IP 段自动抽样测速，下载测速后选出低延迟高带宽 IP；应用时通过 ip_set + black_hole 按响应 IP 匹配，自动覆盖所有 Cloudflare 域名，无需维护域名列表。' },
   github: { label: 'GitHub Hosts 优化', source: 'ip-pref:github', hint: '通过 DoH 解析 GitHub 域名并做 TCP + TLS 证书校验测速，为每个域名选出最快 IP；应用时通过 black_hole 按域名改写响应 IP。' },
 }
 
@@ -208,12 +208,15 @@ onUnmounted(() => { if (pollTimer) window.clearTimeout(pollTimer) })
       <NButton v-for="kind in (['cloudflare', 'github'] as Kind[])" :key="kind" :type="activeKind === kind ? 'primary' : 'default'" @click="activeKind = kind">{{ kindMeta[kind].label }}</NButton>
     </div>
     <p class="field-hint">{{ kindMeta[activeKind].hint }} 发布时来源标记为 <code>{{ kindMeta[activeKind].source }}</code>，可随时用新测速结果替换。</p>
+    <NAlert type="info" class="form-alert" :show-icon="true">
+      Cloudflare 按响应 IP 匹配（自动覆盖所有 Cloudflare 域名），GitHub 按域名精确匹配；两者都由 black_hole 返回静态 A/AAAA（TTL=300）。旧 answer 规则虽然可配置 TTL/优先级，但只能命中明确域名，无法按响应 IP 覆盖整个 Cloudflare 网段，因此本项目统一使用 black_hole。
+    </NAlert>
 
     <NCard v-if="config && profile" size="small" title="测速配置" class="ip-config-card">
       <div class="ip-config-grid">
         <label class="ip-switch"><NSwitch :value="profile.enabled" @update:value="(value) => updateProfile('enabled', value)" /> 启用定时自动刷新</label>
         <label>自动刷新间隔（小时）<NInputNumber :value="intervalHours" :min="0" :max="168" :step="0.5" @update:value="(value) => intervalHours = value ?? 0" /></label>
-        <label class="ip-domain-field">{{ activeKind === 'cloudflare' ? '需要发布 answer 规则的域名（每行一个）' : '需要优化的 GitHub 域名（每行一个）' }}<NInput :value="domainsText" type="textarea" :autosize="{ minRows: 4, maxRows: 10 }" @update:value="(value) => domainsText = value" /></label>
+        <label v-if="activeKind === 'github'" class="ip-domain-field">需要优化的 GitHub 域名（每行一个）<NInput :value="domainsText" type="textarea" :autosize="{ minRows: 4, maxRows: 10 }" @update:value="(value) => domainsText = value" /></label>
         <label v-if="activeKind === 'cloudflare'">Cloudflare IP 段列表 URL（每行一个）<NInput :value="cidrURLsText" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" @update:value="(value) => cidrURLsText = value" /></label>
         <label v-if="activeKind === 'cloudflare'">下载测速 Host<NInput :value="profile.test_host ?? ''" @update:value="(value) => updateProfile('test_host', value)" /></label>
         <label v-if="activeKind === 'github'">DoH 解析端点（每行一个）<NInput :value="dohText" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" @update:value="(value) => dohText = value" /></label>
@@ -224,8 +227,6 @@ onUnmounted(() => { if (pollTimer) window.clearTimeout(pollTimer) })
         <label>最大延迟（ms）<NInputNumber :value="profile.max_latency_ms" :min="10" :max="5000" :step="10" @update:value="(value) => updateProfile('max_latency_ms', value ?? 300)" /></label>
         <label>发布/导出 IP 数<NInputNumber :value="profile.top_n" :min="1" :max="32" @update:value="(value) => updateProfile('top_n', value ?? 4)" /></label>
         <label v-if="activeKind === 'cloudflare'">下载测速数量<NInputNumber :value="profile.download_count" :min="0" :max="64" @update:value="(value) => updateProfile('download_count', value ?? 8)" /></label>
-        <label>answer TTL（秒）<NInputNumber :value="profile.ttl" :min="1" :max="86400" @update:value="(value) => updateProfile('ttl', value ?? 300)" /></label>
-        <label>规则优先级<NInputNumber :value="profile.priority" :min="0" :max="1000" @update:value="(value) => updateProfile('priority', value ?? 100)" /></label>
         <label class="ip-switch"><NSwitch :value="profile.apply" @update:value="(value) => updateProfile('apply', value)" /> 测速完成后自动写入 mosdns 配置（black_hole）</label>
       </div>
     </NCard>

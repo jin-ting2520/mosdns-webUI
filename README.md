@@ -25,7 +25,8 @@
 - Cloudflare 优选 IP：官方 IP 段抽样 TCP 测速 + 下载带宽测速，可展示/导出，或通过 `ip_set` + `black_hole` 把匹配响应改写为优选 IP。
 - GitHub hosts 优化：DoH 解析 + TCP/TLS 证书校验测速，可导出 hosts，或通过 `black_hole` 按域名改写响应 IP，支持定时刷新与自定义 hosts 数据源。
 - 规则版本历史自动只保留最近 10 条；路由订阅优先级即生成配置中的执行顺序。
-- 管理员 session、CSRF 防护、内部 Bearer Token 和非 root 容器部署。`\n- 提供纯静态 ICP 备案展示页（`deploy/icp/`，默认 80 端口，无登录/无后端逻辑）。
+- 管理员 session、CSRF 防护、内部 Bearer Token 和非 root 容器部署。
+- 提供纯静态 ICP 备案展示页（`deploy/icp/`，默认 80 端口，无登录/无后端逻辑）。
 
 
 > [!WARNING]

@@ -10,6 +10,11 @@
 - 查询审计、SQLite 统计、SSE 实时查询流，以及每次实际采纳响应的 `upstream_tag`。
 - controller 不可用时，mosdns 仍使用最近成功持久化的规则快照继续解析。
 - mosdns 配置 schema 由插件参数反射生成，可通过受 token 保护的内部 API 校验并**热重载**（保留 DNS 监听，仅重建插件图）。
+- WebUI 提供 mosdns 全参数可视化编辑器（schema 自动渲染插件参数 + YAML 高级模式）、校验、应用、配置版本历史/回滚。
+- 订阅源支持普通文本域名列表和 V2Ray geosite `.dat`（按分类代码筛选，如 `cn`、`geolocation-!cn`）。
+- 内置优化默认配置：国内优先 DoH 默认上游、国内/国外分流上游组、bootstrap DNS、并发/超时保护与否定缓存。
+- Cloudflare 优选 IP：官方 IP 段抽样 TCP 测速 + 下载带宽测速，可展示/导出/发布为 answer 规则。
+- GitHub hosts 优化：DoH 解析 + TCP/TLS 证书校验测速，可导出 hosts 或发布为 answer 规则，支持定时刷新与自定义 hosts 数据源。
 - 管理员 session、CSRF 防护、内部 Bearer Token 和非 root 容器部署。
 
 
@@ -296,6 +301,32 @@ go -C mosdns test -v ./tests/integration
 更多测试范围和清理方式见 [tests/integration/README.md](tests/integration/README.md)。
 
 ## 配置、数据与运维
+
+### mosdns 配置中心（WebUI「mosdns 配置」）
+
+- **可视化表单**：根据运行中 mosdns 的 `config_manager/schema` 自动渲染顶层配置和全部插件参数（字符串/数字/布尔/枚举/数组/嵌套结构），复杂参数可切换到 YAML 高级模式。
+- **校验与热重载**：应用前先由 mosdns 构建临时插件图校验，成功后原子写配置文件并热重载；reload 失败会自动回滚配置文件。DNS 监听不中断，旧插件图会在在途查询结束后关闭。
+- **监听变更需重启**：`udp_server`/`tcp_server`/`http_server`/`quic_server` 或 include 的监听地址变化会返回 409 `SERVER_RESTART_REQUIRED`，需重启 mosdns 进程。
+- **版本历史**：每次应用保存配置版本（sha256/操作人/时间），支持一键回滚并热重载。controller 首次连接时会自动把运行中的配置登记为基线版本。
+- **权限**：二进制安装在 `/etc/mosdns-manager/mosdns`（目录 `0770 root:mosdns-manager`、配置 `0660`），mosdns 服务需要对配置文件有写权限；Compose 使用 `mosdns-config` 可写卷。
+
+### 订阅源与 `.dat` 支持
+
+- 文本订阅：每行一个域名（支持 `#` 注释），上传 `.txt` 或填写 HTTP(S) URL。
+- V2Ray geosite `.dat`：上传 `.dat` 或填写 `.dat` URL，并填写分类代码（可多个，用逗号/空格分隔）。`Domain` 类型按后缀域名导入，`Full` 类型近似为后缀匹配；`Plain`/`Regex` 条目无法映射到 mosdns 域名集合，会被跳过。
+- `GeoIP.dat`（IP CIDR 类）暂不支持作为域名订阅源。
+
+### 优选 IP（WebUI「网络加速」）
+
+- **Cloudflare**：抓取 Cloudflare 官方 `ips-v4`/`ips-v6` 段并随机抽样，TCP 连接测延迟/丢包，按延迟排序后对候选做固定 IP + SNI 的下载带宽测速，输出低延迟高带宽 IP。
+- **GitHub hosts**：通过可配置 DoH 端点解析 GitHub 域名（A/AAAA），可选自定义 hosts 数据源；对每个候选 IP 做 TCP 测速和 **TLS 证书校验**（SNI=域名），每个域名选择最快 IP。
+- 结果可分页查看、导出 CSV/hosts/JSON，或发布为 `answer` 静态解析规则（来源标记 `ip-pref:cloudflare`/`ip-pref:github`，重新发布时自动替换旧规则；手工规则始终优先，冲突域名会跳过并提示）。
+- 支持按类型配置自动刷新间隔、并发数、超时、延迟阈值、TopN、TTL 和优先级。所有外部数据源 URL 均通过 SSRF 防护（仅公网 IP/端口 80/443，限制重定向）。
+- 不内置或复制 CloudflareSpeedTest（GPL-3.0）代码/数据，也不内置 GitHub520 内容（仓库无 license）；仅实现独立算法并允许用户填写数据源地址。
+
+### 优化默认 mosdns 配置
+
+全新安装预置三组上游：`default_dns`（阿里 DoH，默认）、`domestic_dns`（阿里 + DNSPod DoH + UDP 备用）、`oversea_dns`（Cloudflare + Google DoH 竞速）。默认并发保护 2048/512、查询预算 3s、否定缓存 60s、DoH bootstrap `223.5.5.5:53`，并启用动态规则、查询审计、双栈地址族与热重载能力。
 
 - 生产 Compose：`deploy/docker-compose.yml`。
 - mosdns 配置模板：`deploy/mosdns/config.yaml.tmpl`；运行配置由 `make configs` 或 Release 部署包生成。

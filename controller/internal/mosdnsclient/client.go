@@ -191,10 +191,22 @@ type Rule struct {
 type HTTPClient struct {
 	baseURL, token string
 	http           *http.Client
+	// slowHTTP is used for config validation/hot reload, which may rebuild the
+	// whole plugin graph and legitimately take longer than a regular API call.
+	slowHTTP *http.Client
 }
 
 func New(baseURL, token string, timeout time.Duration) *HTTPClient {
-	return &HTTPClient{baseURL: strings.TrimRight(baseURL, "/"), token: token, http: &http.Client{Timeout: timeout}}
+	slowTimeout := 60 * time.Second
+	if timeout*4 > slowTimeout {
+		slowTimeout = timeout * 4
+	}
+	return &HTTPClient{
+		baseURL:  strings.TrimRight(baseURL, "/"),
+		token:    token,
+		http:     &http.Client{Timeout: timeout},
+		slowHTTP: &http.Client{Timeout: slowTimeout},
+	}
 }
 func ReadToken(path string) (string, error) {
 	data, err := os.ReadFile(path)
@@ -367,6 +379,153 @@ func (c *HTTPClient) ApplyAddressFamily(ctx context.Context, snapshot AddressFam
 func (c *HTTPClient) AuditStatus(ctx context.Context) (AuditStatus, error) {
 	var value AuditStatus
 	return value, c.request(ctx, http.MethodGet, "/plugins/query_audit/status", nil, &value)
+}
+
+// ConfigStatus mirrors mosdns config_manager GET /status.
+type ConfigStatus struct {
+	Generation           uint64 `json:"generation"`
+	PluginCount          int    `json:"plugin_count"`
+	ServerCount          int    `json:"server_count"`
+	ConfigFile           string `json:"config_file"`
+	ConfigSHA256         string `json:"config_sha256,omitempty"`
+	ConfigReadable       bool   `json:"config_readable"`
+	LastReloadMS         int64  `json:"last_reload_duration_ms,omitempty"`
+	LastReloadGeneration uint64 `json:"last_reload_generation,omitempty"`
+	LastReloadError      string `json:"last_reload_error,omitempty"`
+}
+
+// ConfigFile mirrors mosdns config_manager GET /current.
+type ConfigFile struct {
+	ConfigFile   string `json:"config_file"`
+	ConfigSHA256 string `json:"config_sha256"`
+	Content      string `json:"content"`
+}
+
+// ConfigValidation mirrors mosdns config_manager POST /validate.
+type ConfigValidation struct {
+	Valid             bool     `json:"valid"`
+	PluginCount       int      `json:"plugin_count"`
+	Warnings          []string `json:"warnings"`
+	ConfigSHA256      string   `json:"config_sha256"`
+	ServerConfigCount int      `json:"server_config_count"`
+}
+
+// ConfigReload mirrors mosdns config_manager reload/apply result.
+type ConfigReload struct {
+	Applied      bool   `json:"applied"`
+	Generation   uint64 `json:"generation"`
+	PluginCount  int    `json:"plugin_count"`
+	ConfigFile   string `json:"config_file"`
+	ConfigSHA256 string `json:"config_sha256"`
+	DurationMS   int64  `json:"duration_ms"`
+}
+
+// ConfigApplyResult mirrors mosdns config_manager POST /apply.
+type ConfigApplyResult struct {
+	Validation ConfigValidation `json:"validation"`
+	Reload     ConfigReload     `json:"reload"`
+}
+
+// ConfigError is returned by config_manager endpoints with their HTTP status
+// and stable error code (e.g. SERVER_CONFIG_CHANGED).
+type ConfigError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *ConfigError) Error() string {
+	if e.Message == "" {
+		return e.Code
+	}
+	return e.Code + ": " + e.Message
+}
+
+func (c *HTTPClient) ConfigSchema(ctx context.Context) ([]byte, error) {
+	data, err := c.configRaw(ctx, http.MethodGet, "/plugins/config_manager/schema", nil)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+func (c *HTTPClient) ConfigStatus(ctx context.Context) (ConfigStatus, error) {
+	var value ConfigStatus
+	return value, c.configJSON(ctx, http.MethodGet, "/plugins/config_manager/status", nil, &value)
+}
+func (c *HTTPClient) ConfigCurrent(ctx context.Context) (ConfigFile, error) {
+	var value ConfigFile
+	return value, c.configJSON(ctx, http.MethodGet, "/plugins/config_manager/current", nil, &value)
+}
+func (c *HTTPClient) ConfigValidate(ctx context.Context, content []byte) (ConfigValidation, error) {
+	var value ConfigValidation
+	return value, c.configJSON(ctx, http.MethodPost, "/plugins/config_manager/validate", content, &value)
+}
+func (c *HTTPClient) ConfigApply(ctx context.Context, content []byte) (ConfigApplyResult, error) {
+	var value ConfigApplyResult
+	return value, c.configJSON(ctx, http.MethodPost, "/plugins/config_manager/apply", content, &value)
+}
+func (c *HTTPClient) ConfigReload(ctx context.Context) (ConfigReload, error) {
+	var value ConfigReload
+	return value, c.configJSON(ctx, http.MethodPost, "/plugins/config_manager/reload", nil, &value)
+}
+
+func (c *HTTPClient) configJSON(ctx context.Context, method, path string, body []byte, output any) error {
+	response, err := c.configDo(ctx, method, path, body)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	decoder := json.NewDecoder(io.LimitReader(response.Body, 8<<20))
+	if err := decoder.Decode(output); err != nil {
+		return fmt.Errorf("mosdns config api %s returned non-JSON data: %w", path, err)
+	}
+	return nil
+}
+
+func (c *HTTPClient) configRaw(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	response, err := c.configDo(ctx, method, path, body)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read mosdns config api %s: %w", path, err)
+	}
+	return data, nil
+}
+
+func (c *HTTPClient) configDo(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	request, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+c.token)
+	if body != nil {
+		request.Header.Set("Content-Type", "application/yaml")
+	}
+	response, err := c.slowHTTP.Do(request)
+	if err != nil {
+		return nil, fmt.Errorf("mosdns config api %s: %w", path, err)
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		defer response.Body.Close()
+		data, _ := io.ReadAll(io.LimitReader(response.Body, 8192))
+		var payload struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		_ = json.Unmarshal(data, &payload)
+		if payload.Error == "" {
+			payload.Error = strings.TrimSpace(string(data))
+		}
+		return nil, &ConfigError{Status: response.StatusCode, Code: payload.Code, Message: payload.Error}
+	}
+	return response, nil
 }
 func (c *HTTPClient) request(ctx context.Context, method, path string, input, output any) error {
 	isWrite := (method != http.MethodGet && method != http.MethodHead) || strings.HasSuffix(path, "/flush")

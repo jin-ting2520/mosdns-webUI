@@ -62,6 +62,17 @@ async function request<T>(path: string, init: RequestInit = {}, retryCSRF = true
   return body.data as T
 }
 
+export interface SchemaField { name: string; yaml: string; type: string; kind?: string; fields?: SchemaField[]; items?: SchemaField; additional_properties?: SchemaField; enum?: string[] }
+export interface PluginSchema { type: string; fields: SchemaField[] }
+export interface MosdnsConfigSchema { top_level: SchemaField[]; plugin_types: PluginSchema[] }
+export interface MosdnsConfigStatus { generation: number; plugin_count: number; server_count: number; config_file: string; config_sha256?: string; config_readable: boolean; last_reload_duration_ms?: number; last_reload_generation?: number; last_reload_error?: string }
+export interface MosdnsConfigFile { config_file: string; config_sha256: string; content: string }
+export interface MosdnsConfigVersion { id: number; config_sha256: string; status: 'active' | 'superseded' | 'failed'; created_by?: number; created_at_ms: number; applied_at_ms?: number; error_message?: string }
+export interface MosdnsConfigSnapshot { status: MosdnsConfigStatus; current: MosdnsConfigFile; active_version?: MosdnsConfigVersion }
+export interface MosdnsConfigValidation { valid: boolean; plugin_count: number; warnings: string[]; config_sha256: string; server_config_count: number }
+export interface MosdnsConfigReload { applied: boolean; generation: number; plugin_count: number; config_file: string; config_sha256: string; duration_ms: number }
+export interface MosdnsConfigApplyResult { version: MosdnsConfigVersion; validation: MosdnsConfigValidation; reload: MosdnsConfigReload }
+
 export const api = {
   login: (username: string, password: string) => request<{ csrf_token: string }>('/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
   bootstrapStatus: () => request<{ required: boolean }>('/auth/bootstrap'),
@@ -106,6 +117,12 @@ export const api = {
   updateSettings: (settings: Settings) => request<Settings>('/settings', { method: 'PUT', body: JSON.stringify(settings) }),
   clearQueryHistory: () => request<{ cleared: boolean }>('/settings/query-history/clear', { method: 'POST', body: '{}' }),
   auditLogs: (params: QueryParams = {}) => request<{ items: AuditLog[]; next_cursor?: string }>(`/audit-logs?${new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined && value !== '') as Array<[string, string]>).toString()}`),
+  mosdnsConfig: () => request<MosdnsConfigSnapshot>('/mosdns-config'),
+  mosdnsConfigSchema: () => request<MosdnsConfigSchema>('/mosdns-config/schema'),
+  mosdnsConfigVersions: (limit = 50) => request<{ items: MosdnsConfigVersion[] }>(`/mosdns-config/versions?limit=${limit}`),
+  validateMosdnsConfig: (content: string) => request<MosdnsConfigValidation>('/mosdns-config/validate', { method: 'POST', body: JSON.stringify({ content }) }),
+  applyMosdnsConfig: (content: string, expectedSHA256?: string) => request<MosdnsConfigApplyResult>('/mosdns-config', { method: 'PUT', body: JSON.stringify({ content, expected_sha256: expectedSHA256 }) }),
+  rollbackMosdnsConfig: (id: number) => request<MosdnsConfigApplyResult>(`/mosdns-config/versions/${id}/rollback`, { method: 'POST', body: '{}' }),
 }
 
 export function eventStream(params: QueryParams = {}) { const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined && value !== '') as Array<[string, string]>); return new EventSource(`/api/v1/queries/stream?${query.toString()}`, { withCredentials: true }) }

@@ -23,6 +23,7 @@ import (
 	"github.com/managed-dns/controller/internal/config"
 	"github.com/managed-dns/controller/internal/coordination"
 	"github.com/managed-dns/controller/internal/mosdnsclient"
+	"github.com/managed-dns/controller/internal/mosdnsconfig"
 	"github.com/managed-dns/controller/internal/operations"
 	"github.com/managed-dns/controller/internal/queryingest"
 	"github.com/managed-dns/controller/internal/rules"
@@ -41,6 +42,7 @@ type App struct {
 	rules   *rules.Service
 	ingest  *queryingest.Service
 	ops     *operations.Service
+	mosdnsConfig *mosdnsconfig.Service
 
 	maintenanceDone chan struct{}
 	maintenanceOnce sync.Once
@@ -60,7 +62,11 @@ func New(logger *slog.Logger, cfg config.Config, store *storage.Store, client mo
 	bindings := &coordination.UpstreamBindings{}
 	rulesService := rules.New(store, client, bindings)
 	rulesService.AllowPrivateSubscriptions = cfg.Rules.SubscriptionAllowPrivate
-	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), maintenanceDone: make(chan struct{})}
+	var configService *mosdnsconfig.Service
+	if configClient, ok := client.(mosdnsconfig.Client); ok {
+		configService = mosdnsconfig.New(store.DB(), configClient)
+	}
+	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), mosdnsConfig: configService, maintenanceDone: make(chan struct{})}
 }
 
 func (a *App) PublicHandler() http.Handler {
@@ -123,6 +129,12 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Put("/settings", a.requireCSRF(a.updateSettings))
 			protected.Post("/settings/query-history/clear", a.requireCSRF(a.clearQueryHistory))
 			protected.Get("/audit-logs", a.auditLogs)
+			protected.Get("/mosdns-config", a.getMosdnsConfig)
+			protected.Get("/mosdns-config/schema", a.mosdnsConfigSchema)
+			protected.Post("/mosdns-config/validate", a.validateMosdnsConfig)
+			protected.Put("/mosdns-config", a.requireCSRF(a.applyMosdnsConfig))
+			protected.Get("/mosdns-config/versions", a.mosdnsConfigVersions)
+			protected.Post("/mosdns-config/versions/{id}/rollback", a.requireCSRF(a.rollbackMosdnsConfig))
 		})
 	})
 	r.Handle("/*", web.Handler())
@@ -979,6 +991,160 @@ func (a *App) clearQueryHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeData(w, r, http.StatusOK, map[string]bool{"cleared": true})
+}
+
+func (a *App) getMosdnsConfig(w http.ResponseWriter, r *http.Request) {
+	if a.mosdnsConfig == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "CONFIG_MANAGER_UNAVAILABLE", "mosdns 不支持配置管理接口，请部署匹配版本的 mosdns")
+		return
+	}
+	snapshot, err := a.mosdnsConfig.Snapshot(r.Context())
+	if err != nil {
+		a.writeConfigError(w, r, err)
+		return
+	}
+	writeData(w, r, http.StatusOK, snapshot)
+}
+
+func (a *App) mosdnsConfigSchema(w http.ResponseWriter, r *http.Request) {
+	if a.mosdnsConfig == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "CONFIG_MANAGER_UNAVAILABLE", "mosdns 不支持配置管理接口，请部署匹配版本的 mosdns")
+		return
+	}
+	data, err := a.mosdnsConfig.Schema(r.Context())
+	if err != nil {
+		a.writeConfigError(w, r, err)
+		return
+	}
+	writeData(w, r, http.StatusOK, json.RawMessage(data))
+}
+
+func (a *App) validateMosdnsConfig(w http.ResponseWriter, r *http.Request) {
+	if a.mosdnsConfig == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "CONFIG_MANAGER_UNAVAILABLE", "mosdns 不支持配置管理接口，请部署匹配版本的 mosdns")
+		return
+	}
+	var input struct {
+		Content string `json:"content"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	validation, err := a.mosdnsConfig.Validate(r.Context(), input.Content)
+	if err != nil {
+		a.writeConfigError(w, r, err)
+		return
+	}
+	writeData(w, r, http.StatusOK, validation)
+}
+
+func (a *App) applyMosdnsConfig(w http.ResponseWriter, r *http.Request) {
+	if a.mosdnsConfig == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "CONFIG_MANAGER_UNAVAILABLE", "mosdns 不支持配置管理接口，请部署匹配版本的 mosdns")
+		return
+	}
+	var input mosdnsconfig.ApplyInput
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	result, err := a.mosdnsConfig.Apply(r.Context(), input, admin.ID)
+	if err != nil {
+		code := configErrorCode(err)
+		if auditErr := a.ops.Audit(r.Context(), admin.ID, "update", "mosdns_config", "", requestID(r), remoteIP(r), "failed", code); auditErr != nil {
+			a.logger.Error("audit mosdns config apply", "error", auditErr)
+		}
+		a.writeConfigError(w, r, err)
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "update", "mosdns_config", result.Reload.ConfigSHA256, requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit mosdns config apply", "error", auditErr)
+	}
+	writeData(w, r, http.StatusOK, result)
+}
+
+func (a *App) mosdnsConfigVersions(w http.ResponseWriter, r *http.Request) {
+	if a.mosdnsConfig == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "CONFIG_MANAGER_UNAVAILABLE", "mosdns 不支持配置管理接口，请部署匹配版本的 mosdns")
+		return
+	}
+	limit, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if r.URL.Query().Get("limit") != "" && err != nil {
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "invalid limit")
+		return
+	}
+	versions, err := a.mosdnsConfig.Versions(r.Context(), limit)
+	if err != nil {
+		a.writeConfigError(w, r, err)
+		return
+	}
+	writeData(w, r, http.StatusOK, map[string]any{"items": versions})
+}
+
+func (a *App) rollbackMosdnsConfig(w http.ResponseWriter, r *http.Request) {
+	if a.mosdnsConfig == nil {
+		writeError(w, r, http.StatusServiceUnavailable, "CONFIG_MANAGER_UNAVAILABLE", "mosdns 不支持配置管理接口，请部署匹配版本的 mosdns")
+		return
+	}
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	result, err := a.mosdnsConfig.Rollback(r.Context(), id, admin.ID)
+	if err != nil {
+		code := configErrorCode(err)
+		if auditErr := a.ops.Audit(r.Context(), admin.ID, "rollback", "mosdns_config", strconv.FormatInt(id, 10), requestID(r), remoteIP(r), "failed", code); auditErr != nil {
+			a.logger.Error("audit mosdns config rollback", "error", auditErr)
+		}
+		a.writeConfigError(w, r, err)
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "rollback", "mosdns_config", strconv.FormatInt(id, 10), requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit mosdns config rollback", "error", auditErr)
+	}
+	writeData(w, r, http.StatusOK, result)
+}
+
+func configErrorCode(err error) string {
+	var invalid *mosdnsconfig.InvalidConfigError
+	switch {
+	case errors.As(err, &invalid):
+		return "CONFIG_INVALID"
+	case errors.Is(err, mosdnsconfig.ErrServerRestartRequired):
+		return "SERVER_RESTART_REQUIRED"
+	case errors.Is(err, mosdnsconfig.ErrConfigConflict):
+		return "CONFIG_CONFLICT"
+	case errors.Is(err, mosdnsconfig.ErrVersionNotFound):
+		return "NOT_FOUND"
+	default:
+		return "CONFIG_MANAGER_UNAVAILABLE"
+	}
+}
+
+// writeConfigError returns technical config errors verbatim: the admin needs the
+// exact YAML/plugin error to fix the configuration.
+func (a *App) writeConfigError(w http.ResponseWriter, r *http.Request, err error) {
+	code := configErrorCode(err)
+	status := http.StatusBadGateway
+	message := "mosdns 配置服务不可用: " + err.Error()
+	var invalid *mosdnsconfig.InvalidConfigError
+	switch {
+	case errors.As(err, &invalid):
+		status, message = http.StatusBadRequest, invalid.Message
+	case errors.Is(err, mosdnsconfig.ErrServerRestartRequired):
+		status, message = http.StatusConflict, "该修改包含 DNS 监听/端口/server 插件变更，需要完整重启 mosdns 才能生效。"
+	case errors.Is(err, mosdnsconfig.ErrConfigConflict):
+		status, message = http.StatusConflict, "配置已被其他操作修改，请刷新后重试。"
+	case errors.Is(err, mosdnsconfig.ErrVersionNotFound):
+		status, message = http.StatusNotFound, "配置版本不存在。"
+	default:
+		a.logger.Error("mosdns config api failed", "request_id", requestID(r), "error", err)
+	}
+	writeJSON(w, status, map[string]any{
+		"error":      map[string]any{"code": code, "message": message},
+		"request_id": r.Context().Value(requestIDKey),
+	})
 }
 func (a *App) publishRule(w http.ResponseWriter, r *http.Request, operation func(auth.Admin) (rules.Version, error)) {
 	value, err := operation(r.Context().Value(adminKey).(auth.Admin))

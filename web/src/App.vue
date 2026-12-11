@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { dateZhCN, NAlert, NButton, NConfigProvider, NDropdown, NFormItem, NInput, NLayout, NLayoutContent, NLayoutHeader, NModal, zhCN } from 'naive-ui'
-import { Activity, ClipboardList, Database, FileClock, Gauge, Network, Server, Settings } from '@lucide/vue'
+import { Activity, ClipboardList, Database, FileClock, Gauge, Network, Server, Settings, Wrench } from '@lucide/vue'
 import { useAuthStore } from '@/stores/auth'
 import { api } from '@/lib/api'
 import { notify } from '@/lib/notify'
@@ -17,6 +17,7 @@ const navigation = [
   { to: '/queries', label: '查询日志', icon: ClipboardList },
   { to: '/rules', label: '规则管理', icon: FileClock },
   { to: '/upstreams', label: '上游 DNS', icon: Network },
+  { to: '/config', label: 'mosdns 配置', icon: Wrench },
   { to: '/devices', label: '设备列表', icon: Server },
   { to: '/settings', label: '系统设置', icon: Settings },
   { to: '/versions', label: '版本发布', icon: Database },

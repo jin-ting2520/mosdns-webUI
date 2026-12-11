@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const baselineVersion = 2
+const baselineVersion = 3
 
 var ErrLegacySchema = errors.New("existing controller database uses an unsupported schema; a new empty database is required")
 
@@ -21,10 +21,22 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := s.db.QueryRowContext(ctx, `SELECT version FROM schema_migrations`).Scan(&version); err != nil {
 			return fmt.Errorf("%w (migration marker)", ErrLegacySchema)
 		}
-		if version == 1 {
+		switch version {
+		case 1:
 			if err := s.migrateV1ToV2(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV2ToV3(ctx); err != nil {
+				return err
+			}
+		case 2:
+			if err := s.migrateV2ToV3(ctx); err != nil {
+				return err
+			}
+		case baselineVersion:
+			// already current
+		default:
+			return fmt.Errorf("%w (unsupported schema version %d)", ErrLegacySchema, version)
 		}
 		return s.verifyBaseline(ctx)
 	}
@@ -72,7 +84,29 @@ func (s *Store) verifyBaseline(ctx context.Context) error {
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('dns_queries') WHERE name='answer_rule_id'`).Scan(&answerRuleColumn); err != nil || answerRuleColumn != 1 {
 		return fmt.Errorf("%w (missing dns_queries.answer_rule_id)", ErrLegacySchema)
 	}
+	var configTable int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='mosdns_config_versions'`).Scan(&configTable); err != nil || configTable != 1 {
+		return fmt.Errorf("%w (missing mosdns_config_versions)", ErrLegacySchema)
+	}
 	return nil
+}
+
+// migrateV2ToV3 adds the mosdns managed-config version history table.
+func (s *Store) migrateV2ToV3(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, statement := range mosdnsConfigSchema {
+		if _, err := tx.ExecContext(ctx, statement); err != nil && !strings.Contains(err.Error(), "already exists") {
+			return fmt.Errorf("migrate controller schema v2 to v3: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=2`, baselineVersion); err != nil {
+		return fmt.Errorf("migrate controller schema v2 to v3: %w", err)
+	}
+	return tx.Commit()
 }
 
 func (s *Store) migrateV1ToV2(ctx context.Context) error {
@@ -114,8 +148,7 @@ func (s *Store) migrateV1ToV2(ctx context.Context) error {
 }
 
 var baselineSchema = []string{
-	`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)`,
-	`CREATE TABLE admins (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)), created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)`,
+	`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY)`,	`CREATE TABLE admins (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL, disabled INTEGER NOT NULL DEFAULT 0 CHECK(disabled IN (0,1)), created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)`,
 	`CREATE TABLE sessions (token_hash BLOB PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE, csrf_hash BLOB NOT NULL, client_ip TEXT, user_agent TEXT, created_at_ms INTEGER NOT NULL, last_seen_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL)`,
 	`CREATE INDEX idx_sessions_admin ON sessions(admin_id)`,
 	`CREATE INDEX idx_sessions_expires ON sessions(expires_at_ms)`,
@@ -153,4 +186,16 @@ var baselineSchema = []string{
 	`CREATE TABLE dns_stats_hourly_upstream_group (hour_start_ms INTEGER NOT NULL, upstream_group_id TEXT NOT NULL, query_count INTEGER NOT NULL, error_count INTEGER NOT NULL, cache_hit_count INTEGER NOT NULL, latency_sum_us INTEGER NOT NULL, latency_max_us INTEGER NOT NULL, PRIMARY KEY(hour_start_ms,upstream_group_id)) WITHOUT ROWID`,
 	`CREATE TABLE dns_stats_hourly_latency_bucket (hour_start_ms INTEGER NOT NULL, upper_bound_us INTEGER NOT NULL, query_count INTEGER NOT NULL, PRIMARY KEY(hour_start_ms,upper_bound_us)) WITHOUT ROWID`,
 	`CREATE TABLE system_state (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)`,
+}
+
+// mosdnsConfigSchema is shared between the fresh baseline and the v2->v3
+// migration so both paths create exactly the same table contract.
+var mosdnsConfigSchema = []string{
+	`CREATE TABLE mosdns_config_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, config_sha256 TEXT NOT NULL UNIQUE, content TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','superseded','failed')), created_by INTEGER REFERENCES admins(id) ON DELETE SET NULL, created_at_ms INTEGER NOT NULL, applied_at_ms INTEGER, error_message TEXT NOT NULL DEFAULT '')`,
+	`CREATE UNIQUE INDEX uq_mosdns_config_active ON mosdns_config_versions(status) WHERE status='active'`,
+	`CREATE INDEX idx_mosdns_config_created ON mosdns_config_versions(created_at_ms DESC)`,
+}
+
+func init() {
+	baselineSchema = append(baselineSchema, mosdnsConfigSchema...)
 }

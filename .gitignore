@@ -9,6 +9,7 @@ deploy/secrets/*
 # 构建产物与本地依赖。
 mosdns/mosdns
 controller/controller
+.build/
 web/node_modules/
 web/dist/
 web/*.tsbuildinfo

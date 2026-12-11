@@ -1,4 +1,8 @@
-# mosdns v5.3.4 兼容性审计报告
+# mosdns 兼容性审计报告
+
+> 说明：本报告最初针对官方 `v5.3.4` 编写。当前仓库已把 `mosdns/` 迁移到官方 `main` commit
+> `9cfb7ce`（v5.3.4 之后，主要是依赖与 Go 版本更新）并叠加本项目定制插件，
+> 实际基线以 `mosdns/UPSTREAM_COMMIT` 与 `patches/mosdns/` 为准；下表保留 v5.3.4 审计记录作为历史参考。
 
 ## 范围与来源
 

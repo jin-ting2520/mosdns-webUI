@@ -19,31 +19,16 @@
 
 ## 获取源码
 
-`mosdns/` 是 Git 子模块。首次克隆时使用 `--recurse-submodules`，可同时检出根仓库锁定的 mosdns 精确提交：
+`mosdns/` 是**随仓库一起分发（vendored）**的定制 mosdns 源码，不再使用 Git submodule。首次克隆后即可直接构建：
 
 ```bash
-git clone --recurse-submodules https://github.com/luoye663/mosdns-controller.git
+git clone https://github.com/luoye663/mosdns-controller.git
 cd mosdns-controller
 ```
 
-已克隆但未初始化子模块的仓库，执行：
-
-```bash
-git submodule update --init --recursive
-```
-
-更新根仓库并检出其锁定的 mosdns 版本：
-
-```bash
-git pull --ff-only
-git submodule update --init --recursive
-```
-
-根仓库锁定具体的 mosdns 提交，保证构建可复现。`mosdns` 的日常开发分支为 `managed-dns`；仅在需要主动获取该分支最新代码时执行：
-
-```bash
-git submodule update --remote mosdns
-```
+- mosdns 上游基线：官方 `IrineSistiana/mosdns` 的 `main` 分支 commit `9cfb7ce`（v5.3.4 之后的依赖/Go 版本更新）。
+- 本项目在 `mosdns/` 中的定制改动（dynamic_rule_engine、query_audit、dynamic_upstream_registry、dynamic_address_family 等）同时以补丁形式保存在 `patches/mosdns/0001-managed-dns-custom-features.patch`，便于日后跟进上游。
+- 升级 mosdns 上游的流程见 [mosdns/UPSTREAM.md](mosdns/UPSTREAM.md)。
 
 该操作会更新根仓库记录的 mosdns 提交，提交根仓库变更前应完成相应测试并检查 `git status`。
 
@@ -320,7 +305,7 @@ go -C mosdns test -v ./tests/integration
 
 ## 版本与许可证
 
-- mosdns 基线：`v5.3.4`，commit `b7323188bab1ea742538aeccb31b692bc4967d1b`。
+- mosdns 上游基线：官方 `main` commit `9cfb7ce`（v5.3.4 之后），定制改动见 `mosdns/UPSTREAM.md` 与 `patches/mosdns/`。
 - 兼容性审计：[docs/mosdns-v5.3.4-compatibility.md](docs/mosdns-v5.3.4-compatibility.md)。
 - 开发说明：[docs/development.md](docs/development.md)。
 - GPL 边界：[docs/license-boundary.md](docs/license-boundary.md)。

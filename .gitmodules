@@ -1,4 +1,0 @@
-[submodule "mosdns"]
-	path = mosdns
-	url = https://github.com/luoye663/mosdns.git
-	branch = managed-dns

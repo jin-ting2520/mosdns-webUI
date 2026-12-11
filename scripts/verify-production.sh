@@ -2,7 +2,7 @@
 # 在发布镜像前执行本地静态检查；不会生成或读取真实 secret。
 set -euo pipefail
 
-grep -q 'MOSDNS_BASE := v5.3.4' Makefile
+grep -q 'MOSDNS_BASE := 9cfb7ce' Makefile
 grep -q '"53:53/udp"' deploy/docker-compose.yml
 grep -q '"53:53/tcp"' deploy/docker-compose.yml
 grep -q '"8080:8080/tcp"' deploy/docker-compose.yml

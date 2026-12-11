@@ -1,5 +1,6 @@
 .git/
 .local/
+.build/
 deploy/secrets/
 deploy/binary/package/
 deploy/binary/*.tar.gz

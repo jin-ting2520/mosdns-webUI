@@ -52,7 +52,7 @@ ghcr.io/luoye663/mosdns-controller
 | `PROJECT_VERSION` | `git describe --tags --always --dirty`，失败时为 `dev` | 手动输入的完整版本，例如 `v1.2.3` | 显示在两个程序的版本信息中 |
 | `GIT_COMMIT` | 当前短 commit，失败时为 `unknown` | 已通过 CI 的目标完整 commit | 用于定位构建源码 |
 | `BUILD_TIME` | 当前 UTC 时间，失败时为 `unknown` | 目标 commit 的 ISO 8601 时间 | 使用 commit 时间可使重复构建元数据一致 |
-| `MOSDNS_BASE` | `v5.3.4` | `v5.3.4` | 声明兼容的 mosdns 基础版本 |
+| `MOSDNS_BASE` | `9cfb7ce` | `9cfb7ce` | 声明兼容的 mosdns 上游基线 commit |
 | `BINARY_GOOS` | 当前 Go 环境的 GOOS，失败时为 `linux` | `linux` | 二进制目标操作系统 |
 | `BINARY_GOARCH` | 当前 Go 环境的 GOARCH，失败时为 `amd64` | matrix 中的 `amd64` 或 `arm64` | 二进制目标架构和归档名的一部分 |
 
@@ -72,7 +72,7 @@ make binary-package \
 
 上述值是 Make 变量和 Docker build args，不是运行时环境变量，也不应配置为 GitHub secrets。发布工作流会从已校验的版本输入和目标 commit 计算它们。
 
-Docker 镜像使用各自源码的 commit：controller 镜像注入已通过 CI 的主仓库 commit，mosdns 镜像注入根仓库锁定的 `mosdns/` 子模块 commit。这样 `version` 命令可准确定位两个镜像各自的源码。
+Docker 镜像使用各自源码的 commit：controller 镜像注入已通过 CI 的主仓库 commit，mosdns 镜像注入 `mosdns/UPSTREAM_COMMIT` 中记录的上游 commit。这样 `version` 命令可准确定位两个镜像各自的源码。
 
 发布工作流还会渲染生产 Compose 配置，并生成 `mosdns-manager-docker.tar.gz`。归档包含 `docker-compose.yml`、`.env`、`mosdns/config.yaml`、`controller/config.yaml` 和空的 `secrets/` 目录；`.env` 中的 `MOSDNS_VERSION` 固定为当前 Release 对应的镜像标签。
 
@@ -89,7 +89,7 @@ Docker 镜像使用各自源码的 commit：controller 镜像注入已通过 CI 
 | 镜像架构 | `linux/amd64,linux/arm64` | 两个 `docker/build-push-action` 的 `platforms` |
 | Go 版本 | `1.26.x` | `actions/setup-go` |
 | Node.js 版本 | `22` | `actions/setup-node` |
-| mosdns 基础版本 | `v5.3.4` | Makefile、两个 Dockerfile 和 workflow 的 `MOSDNS_BASE` |
+| mosdns 上游基线 | `9cfb7ce` | Makefile、两个 Dockerfile 和 workflow 的 `MOSDNS_BASE` |
 
 调整 `MOSDNS_BASE` 时必须同时检查并更新 Makefile、`mosdns/Dockerfile`、`controller/Dockerfile` 和发布 workflow，随后完成两个架构的二进制及镜像测试。
 
@@ -135,7 +135,7 @@ latest
 
 发布步骤：
 
-1. 确认目标改动和子模块引用已经合并并推送到 `main`，等待该提交的 `CI` workflow 成功。
+1. 确认目标改动（含 vendored `mosdns/` 变更）已经合并并推送到 `main`，等待该提交的 `CI` workflow 成功。
 2. 打开 GitHub 仓库的 `Actions` -> `Release` -> `Run workflow`。
 3. Branch 选择 `main`，输入完整版本，例如 `v1.2.3` 或 `v1.2.3-rc.1`，然后启动 workflow。
 

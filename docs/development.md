@@ -2,7 +2,7 @@
 
 ## 固定基线
 
-`mosdns/` 必须停留在官方 `v5.3.4` commit `b7323188bab1ea742538aeccb31b692bc4967d1b`。升级前必须更新兼容性报告并运行对应契约测试。
+`mosdns/` 是随仓库分发的 vendored 源码：官方 `IrineSistiana/mosdns` `main` commit `9cfb7ce`（v5.3.4 之后）+ 本项目自定义插件。对应上游 commit 记录在 `mosdns/UPSTREAM_COMMIT`，定制改动补丁为 `patches/mosdns/0001-managed-dns-custom-features.patch`；升级上游的完整流程见 [mosdns/UPSTREAM.md](../mosdns/UPSTREAM.md)。升级前必须更新兼容性报告并运行对应契约测试。
 
 ## 构建与测试
 

@@ -293,3 +293,7 @@ func (m *Mosdns) ConfigPath() string {
 }
 
 func (m *Mosdns) setConfigPath(path string) { m.configPath.Store(path) }
+
+// MosdnsBase is the upstream mosdns commit this build is based on. It is set
+// via -ldflags so plugin status endpoints do not hard-code a stale version.
+var MosdnsBase = "unknown"

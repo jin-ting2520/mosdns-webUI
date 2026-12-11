@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -41,7 +42,7 @@ func (p *Plugin) authorize(next http.Handler) http.Handler {
 func (p *Plugin) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	snapshot := p.store.Load()
 	response := statusResponse{
-		SchemaVersion: SchemaVersion, PluginVersion: Version, MosdnsBase: "v5.3.4",
+		SchemaVersion: SchemaVersion, PluginVersion: Version, MosdnsBase: coremain.MosdnsBase,
 		State: p.state(), SnapshotFileOK: p.snapshotFileOK.Load(),
 		LastCompileDurationMS: p.lastCompileDuration.Load(),
 		MemoryRSSBytes:        processRSSBytes(),

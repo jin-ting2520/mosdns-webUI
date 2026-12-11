@@ -15,7 +15,7 @@ BINARY_PACKAGE_DIR := $(BINARY_DEPLOY_DIR)/package
 BINARY_GOOS ?= $(or $(shell go env GOOS 2>/dev/null),linux)
 BINARY_GOARCH ?= $(or $(shell go env GOARCH 2>/dev/null),amd64)
 BINARY_ARCHIVE := $(BINARY_DEPLOY_DIR)/mosdns-manager-$(BINARY_GOOS)-$(BINARY_GOARCH).tar.gz
-MOSDNS_LDFLAGS = -s -w -X 'main.projectVersion=$(PROJECT_VERSION)' -X 'main.gitCommit=$(MOSDNS_GIT_COMMIT)' -X 'main.mosdnsBase=$(MOSDNS_BASE)' -X 'main.buildTime=$(BUILD_TIME)' -X 'github.com/IrineSistiana/mosdns/v5/plugin/executable/dynamic_rule_engine.Version=$(PROJECT_VERSION)' -X 'github.com/IrineSistiana/mosdns/v5/plugin/executable/query_audit.Version=$(PROJECT_VERSION)'
+MOSDNS_LDFLAGS = -s -w -X 'main.projectVersion=$(PROJECT_VERSION)' -X 'main.gitCommit=$(MOSDNS_GIT_COMMIT)' -X 'main.mosdnsBase=$(MOSDNS_BASE)' -X 'github.com/IrineSistiana/mosdns/v5/coremain.MosdnsBase=$(MOSDNS_BASE)' -X 'main.buildTime=$(BUILD_TIME)' -X 'github.com/IrineSistiana/mosdns/v5/plugin/executable/dynamic_rule_engine.Version=$(PROJECT_VERSION)' -X 'github.com/IrineSistiana/mosdns/v5/plugin/executable/query_audit.Version=$(PROJECT_VERSION)'
 CONTROLLER_LDFLAGS = -s -w -X 'github.com/managed-dns/controller/internal/version.ProjectVersion=$(PROJECT_VERSION)' -X 'github.com/managed-dns/controller/internal/version.GitCommit=$(GIT_COMMIT)' -X 'github.com/managed-dns/controller/internal/version.MosdnsBase=$(MOSDNS_BASE)' -X 'github.com/managed-dns/controller/internal/version.BuildTime=$(BUILD_TIME)'
 
 .PHONY: build build-go test race lint web-build web-embed configs compose-up compose-down local-init local-mosdns local-controller local-up local-create-admin local-clean binary-package binary-package-no-web binary-copy binary-clean print-mosdns-commit

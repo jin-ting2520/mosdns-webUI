@@ -781,7 +781,7 @@ index 0000000..d81eec2
 +
 +func osReadFile(path string) ([]byte, error) { return os.ReadFile(path) }
 diff --git a/coremain/mosdns.go b/coremain/mosdns.go
-index d9d3b21..8a77a5b 100644
+index d9d3b21..fbc2722 100644
 --- a/coremain/mosdns.go
 +++ b/coremain/mosdns.go
 @@ -20,55 +20,68 @@
@@ -877,7 +877,7 @@ index d9d3b21..8a77a5b 100644
  		}
  		m.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
  			defer done()
-@@ -86,159 +99,197 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
+@@ -86,159 +99,201 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
  		})
  	}
  
@@ -1182,6 +1182,10 @@ index d9d3b21..8a77a5b 100644
 +}
 +
 +func (m *Mosdns) setConfigPath(path string) { m.configPath.Store(path) }
++
++// MosdnsBase is the upstream mosdns commit this build is based on. It is set
++// via -ldflags so plugin status endpoints do not hard-code a stale version.
++var MosdnsBase = "unknown"
 diff --git a/coremain/plugin.go b/coremain/plugin.go
 index d222cd4..724c49e 100644
 --- a/coremain/plugin.go
@@ -6186,10 +6190,10 @@ index 0000000..178fdea
 +}
 diff --git a/plugin/executable/dynamic_rule_engine/api.go b/plugin/executable/dynamic_rule_engine/api.go
 new file mode 100644
-index 0000000..f80c631
+index 0000000..d340f19
 --- /dev/null
 +++ b/plugin/executable/dynamic_rule_engine/api.go
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,256 @@
 +package dynamic_rule_engine
 +
 +import (
@@ -6202,6 +6206,7 @@ index 0000000..f80c631
 +	"strings"
 +	"time"
 +
++	"github.com/IrineSistiana/mosdns/v5/coremain"
 +	"github.com/go-chi/chi/v5"
 +)
 +
@@ -6233,7 +6238,7 @@ index 0000000..f80c631
 +func (p *Plugin) handleStatus(w http.ResponseWriter, _ *http.Request) {
 +	snapshot := p.store.Load()
 +	response := statusResponse{
-+		SchemaVersion: SchemaVersion, PluginVersion: Version, MosdnsBase: "v5.3.4",
++		SchemaVersion: SchemaVersion, PluginVersion: Version, MosdnsBase: coremain.MosdnsBase,
 +		State: p.state(), SnapshotFileOK: p.snapshotFileOK.Load(),
 +		LastCompileDurationMS: p.lastCompileDuration.Load(),
 +		MemoryRSSBytes:        processRSSBytes(),

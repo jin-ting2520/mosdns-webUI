@@ -73,6 +73,16 @@ export interface MosdnsConfigValidation { valid: boolean; plugin_count: number; 
 export interface MosdnsConfigReload { applied: boolean; generation: number; plugin_count: number; config_file: string; config_sha256: string; duration_ms: number }
 export interface MosdnsConfigApplyResult { version: MosdnsConfigVersion; validation: MosdnsConfigValidation; reload: MosdnsConfigReload }
 
+export interface IPPrefKindConfig {
+  enabled: boolean; interval_seconds: number; domains: string[]; cidr_urls?: string[]; doh_endpoints?: string[]; hosts_url?: string;
+  port: number; concurrent: number; attempts: number; tcp_timeout_ms: number; tls_timeout_ms: number; download_timeout_ms: number;
+  test_host?: string; test_path?: string; download_bytes: number; download_count: number; top_n: number; max_latency_ms: number; ttl: number; priority: number; apply: boolean
+}
+export interface IPPrefConfig { cloudflare: IPPrefKindConfig; github: IPPrefKindConfig }
+export interface IPPrefResult { rank: number; domain?: string; ip: string; family: number; latency_ms: number; loss: number; download_mbps?: number; tls_ok: boolean; error?: string }
+export interface IPPrefRun { id: number; kind: 'cloudflare' | 'github'; status: 'running' | 'succeeded' | 'failed'; started_at_ms: number; finished_at_ms?: number; total: number; probed: number; succeeded: number; error?: string; config: IPPrefKindConfig; results?: IPPrefResult[] }
+export interface IPPrefApplyOutcome { kind: string; source: string; version: Version; applied: number; skipped?: string[]; rule_count: number }
+
 export const api = {
   login: (username: string, password: string) => request<{ csrf_token: string }>('/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
   bootstrapStatus: () => request<{ required: boolean }>('/auth/bootstrap'),
@@ -123,6 +133,21 @@ export const api = {
   validateMosdnsConfig: (content: string) => request<MosdnsConfigValidation>('/mosdns-config/validate', { method: 'POST', body: JSON.stringify({ content }) }),
   applyMosdnsConfig: (content: string, expectedSHA256?: string) => request<MosdnsConfigApplyResult>('/mosdns-config', { method: 'PUT', body: JSON.stringify({ content, expected_sha256: expectedSHA256 }) }),
   rollbackMosdnsConfig: (id: number) => request<MosdnsConfigApplyResult>(`/mosdns-config/versions/${id}/rollback`, { method: 'POST', body: '{}' }),
+  ipPrefConfig: () => request<IPPrefConfig>('/ip-pref/config'),
+  updateIPPrefConfig: (config: IPPrefConfig) => request<IPPrefConfig>('/ip-pref/config', { method: 'PUT', body: JSON.stringify(config) }),
+  startIPPrefRun: (kind: 'cloudflare' | 'github') => request<IPPrefRun>('/ip-pref/runs', { method: 'POST', body: JSON.stringify({ kind }) }),
+  ipPrefRuns: (limit = 20) => request<{ items: IPPrefRun[] }>(`/ip-pref/runs?limit=${limit}`),
+  ipPrefRun: (id: number) => request<IPPrefRun>(`/ip-pref/runs/${id}`),
+  applyIPPrefRun: (id: number) => request<IPPrefApplyOutcome>(`/ip-pref/runs/${id}/apply`, { method: 'POST', body: '{}' }),
+  async downloadIPPrefExport(id: number, format: 'csv' | 'hosts' | 'json'): Promise<Blob> {
+    const response = await fetch(`/api/v1/ip-pref/runs/${id}/export?format=${format}`, { credentials: 'include' })
+    if (!response.ok) {
+      let message = `导出失败（HTTP ${response.status}）`
+      try { const payload = await response.json() as { error?: { message?: string } }; if (payload.error?.message) message = payload.error.message } catch { /* ignore */ }
+      throw new Error(message)
+    }
+    return response.blob()
+  },
 }
 
 export function eventStream(params: QueryParams = {}) { const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined && value !== '') as Array<[string, string]>); return new EventSource(`/api/v1/queries/stream?${query.toString()}`, { withCredentials: true }) }

@@ -280,7 +280,7 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 }
 
 func (s *Service) databaseSettings(ctx context.Context) (Settings, bool, error) {
-	settings := Settings{CacheEnabled: true, NegativeCacheEnabled: true, NegativeCacheTTL: 30, QueryRetentionDays: 7, DatabaseMaxSizeGiB: 2, AddressFamilyMode: "dual_stack"}
+	settings := Settings{CacheEnabled: true, NegativeCacheEnabled: true, NegativeCacheTTL: 60, QueryRetentionDays: 7, DatabaseMaxSizeGiB: 2, AddressFamilyMode: "dual_stack"}
 	rows, err := s.db.QueryContext(ctx, `SELECT key,value_json FROM system_state WHERE key IN ('cache_enabled','cache_ttl','negative_cache_enabled','negative_cache_ttl','query_retention_days','database_max_size_gib','address_family_mode','default_upstream_group_id')`)
 	if err != nil {
 		return Settings{}, false, err

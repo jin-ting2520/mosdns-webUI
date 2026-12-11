@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const baselineVersion = 4
+const baselineVersion = 5
 
 var ErrLegacySchema = errors.New("existing controller database uses an unsupported schema; a new empty database is required")
 
@@ -19,7 +19,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if tableCount != 0 {
 		var version int
 		if err := s.db.QueryRowContext(ctx, `SELECT version FROM schema_migrations`).Scan(&version); err != nil {
-			return fmt.Errorf("%w (migration marker)", ErrLegacySchema)
+			return fmt.Errorf("%w (migration marker: %v)", ErrLegacySchema, err)
 		}
 		switch version {
 		case 1:
@@ -32,6 +32,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if err := s.migrateV3ToV4(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV4ToV5(ctx); err != nil {
+				return err
+			}
 		case 2:
 			if err := s.migrateV2ToV3(ctx); err != nil {
 				return err
@@ -39,8 +42,18 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if err := s.migrateV3ToV4(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV4ToV5(ctx); err != nil {
+				return err
+			}
 		case 3:
 			if err := s.migrateV3ToV4(ctx); err != nil {
+				return err
+			}
+			if err := s.migrateV4ToV5(ctx); err != nil {
+				return err
+			}
+		case 4:
+			if err := s.migrateV4ToV5(ctx); err != nil {
 				return err
 			}
 		case baselineVersion:
@@ -103,6 +116,10 @@ func (s *Store) verifyBaseline(ctx context.Context) error {
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('rule_subscriptions') WHERE name='dat_code'`).Scan(&datCodeColumn); err != nil || datCodeColumn != 1 {
 		return fmt.Errorf("%w (missing rule_subscriptions.dat_code)", ErrLegacySchema)
 	}
+	var ipPrefTable int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ip_pref_runs'`).Scan(&ipPrefTable); err != nil || ipPrefTable != 1 {
+		return fmt.Errorf("%w (missing ip_pref_runs)", ErrLegacySchema)
+	}
 	return nil
 }
 
@@ -121,7 +138,7 @@ func (s *Store) migrateV3ToV4(ctx context.Context) error {
 			return fmt.Errorf("migrate controller schema v3 to v4: %w", err)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=3`, baselineVersion); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=3`, 4); err != nil {
 		return fmt.Errorf("migrate controller schema v3 to v4: %w", err)
 	}
 	return tx.Commit()
@@ -139,7 +156,7 @@ func (s *Store) migrateV2ToV3(ctx context.Context) error {
 			return fmt.Errorf("migrate controller schema v2 to v3: %w", err)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=2`, baselineVersion); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=2`, 3); err != nil {
 		return fmt.Errorf("migrate controller schema v2 to v3: %w", err)
 	}
 	return tx.Commit()
@@ -234,4 +251,31 @@ var mosdnsConfigSchema = []string{
 
 func init() {
 	baselineSchema = append(baselineSchema, mosdnsConfigSchema...)
+	baselineSchema = append(baselineSchema, ipPrefSchema...)
+}
+
+// ipPrefSchema stores IP preference (Cloudflare/GitHub acceleration) runs.
+var ipPrefSchema = []string{
+	`CREATE TABLE ip_pref_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK(kind IN ('cloudflare','github')), status TEXT NOT NULL CHECK(status IN ('running','succeeded','failed')), started_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, total INTEGER NOT NULL DEFAULT 0, probed INTEGER NOT NULL DEFAULT 0, succeeded INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', config_json TEXT NOT NULL DEFAULT '{}')`,
+	`CREATE INDEX idx_ip_pref_runs_started ON ip_pref_runs(started_at_ms DESC)`,
+	`CREATE TABLE ip_pref_results (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id INTEGER NOT NULL REFERENCES ip_pref_runs(id) ON DELETE CASCADE, rank INTEGER NOT NULL, domain TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL, family INTEGER NOT NULL, latency_ms REAL NOT NULL DEFAULT 0, loss REAL NOT NULL DEFAULT 0, download_mbps REAL NOT NULL DEFAULT 0, tls_ok INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '')`,
+	`CREATE INDEX idx_ip_pref_results_run ON ip_pref_results(run_id,rank)`,
+}
+
+// migrateV4ToV5 adds IP preference measurement history.
+func (s *Store) migrateV4ToV5(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, statement := range ipPrefSchema {
+		if _, err := tx.ExecContext(ctx, statement); err != nil && !strings.Contains(err.Error(), "already exists") {
+			return fmt.Errorf("migrate controller schema v4 to v5: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=4`, baselineVersion); err != nil {
+		return fmt.Errorf("migrate controller schema v4 to v5: %w", err)
+	}
+	return tx.Commit()
 }

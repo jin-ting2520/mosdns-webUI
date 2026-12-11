@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -22,6 +23,7 @@ import (
 	"github.com/managed-dns/controller/internal/auth"
 	"github.com/managed-dns/controller/internal/config"
 	"github.com/managed-dns/controller/internal/coordination"
+	"github.com/managed-dns/controller/internal/ippref"
 	"github.com/managed-dns/controller/internal/mosdnsclient"
 	"github.com/managed-dns/controller/internal/mosdnsconfig"
 	"github.com/managed-dns/controller/internal/operations"
@@ -43,6 +45,7 @@ type App struct {
 	ingest  *queryingest.Service
 	ops     *operations.Service
 	mosdnsConfig *mosdnsconfig.Service
+	ipPref  *ippref.Service
 
 	maintenanceDone chan struct{}
 	maintenanceOnce sync.Once
@@ -66,7 +69,7 @@ func New(logger *slog.Logger, cfg config.Config, store *storage.Store, client mo
 	if configClient, ok := client.(mosdnsconfig.Client); ok {
 		configService = mosdnsconfig.New(store.DB(), configClient)
 	}
-	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), mosdnsConfig: configService, maintenanceDone: make(chan struct{})}
+	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), mosdnsConfig: configService, ipPref: ippref.New(store.DB(), rulesService, logger), maintenanceDone: make(chan struct{})}
 }
 
 func (a *App) PublicHandler() http.Handler {
@@ -135,6 +138,13 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Put("/mosdns-config", a.requireCSRF(a.applyMosdnsConfig))
 			protected.Get("/mosdns-config/versions", a.mosdnsConfigVersions)
 			protected.Post("/mosdns-config/versions/{id}/rollback", a.requireCSRF(a.rollbackMosdnsConfig))
+			protected.Get("/ip-pref/config", a.ipPrefConfig)
+			protected.Put("/ip-pref/config", a.requireCSRF(a.updateIPPrefConfig))
+			protected.Post("/ip-pref/runs", a.requireCSRF(a.startIPPrefRun))
+			protected.Get("/ip-pref/runs", a.ipPrefRuns)
+			protected.Get("/ip-pref/runs/{id}", a.ipPrefRun)
+			protected.Get("/ip-pref/runs/{id}/export", a.exportIPPrefRun)
+			protected.Post("/ip-pref/runs/{id}/apply", a.requireCSRF(a.applyIPPrefRun))
 		})
 	})
 	r.Handle("/*", web.Handler())
@@ -173,6 +183,12 @@ func (a *App) StartMaintenance() {
 			}
 		}()
 	})
+	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
+	a.ipPref.StartScheduler(schedulerCtx)
+	go func() {
+		<-a.maintenanceDone
+		cancelScheduler()
+	}()
 }
 
 // purgeExpiredSessions 定期清理过期会话，避免 sessions 表只增不减。
@@ -1145,6 +1161,125 @@ func (a *App) writeConfigError(w http.ResponseWriter, r *http.Request, err error
 		"error":      map[string]any{"code": code, "message": message},
 		"request_id": r.Context().Value(requestIDKey),
 	})
+}
+
+func (a *App) ipPrefConfig(w http.ResponseWriter, r *http.Request) {
+	cfg, err := a.ipPref.Config(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "load ip preference config failed")
+		return
+	}
+	writeData(w, r, http.StatusOK, cfg)
+}
+
+func (a *App) updateIPPrefConfig(w http.ResponseWriter, r *http.Request) {
+	var input ippref.Config
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	cfg, err := a.ipPref.UpdateConfig(r.Context(), input, admin.ID)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "update", "ip_preference", "", requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit ip preference config", "error", auditErr)
+	}
+	writeData(w, r, http.StatusOK, cfg)
+}
+
+func (a *App) startIPPrefRun(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Kind string `json:"kind"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	run, err := a.ipPref.Start(r.Context(), input.Kind)
+	if err != nil {
+		if errors.Is(err, ippref.ErrRunActive) && run != nil {
+			writeData(w, r, http.StatusConflict, map[string]any{"run": run, "error": map[string]any{"code": "RUN_IN_PROGRESS", "message": "该类型的测速任务正在运行"}})
+			return
+		}
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "start", "ip_preference_run", strconv.FormatInt(run.ID, 10), requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit ip preference run", "error", auditErr)
+	}
+	writeData(w, r, http.StatusAccepted, run)
+}
+
+func (a *App) ipPrefRuns(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	runs, err := a.ipPref.Runs(r.Context(), limit)
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "list ip preference runs failed")
+		return
+	}
+	writeData(w, r, http.StatusOK, map[string]any{"items": runs})
+}
+
+func (a *App) ipPrefRun(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	run, err := a.ipPref.Run(r.Context(), id)
+	if errors.Is(err, ippref.ErrRunNotFound) {
+		writeError(w, r, http.StatusNotFound, "NOT_FOUND", "测速任务不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "load ip preference run failed")
+		return
+	}
+	writeData(w, r, http.StatusOK, run)
+}
+
+func (a *App) exportIPPrefRun(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	format := r.URL.Query().Get("format")
+	if format == "" {
+		format = "csv"
+	}
+	content, contentType, err := a.ipPref.Export(r.Context(), id, format)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "EXPORT_FAILED", err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="ip-pref-%d.%s"`, id, format))
+	_, _ = w.Write([]byte(content))
+}
+
+func (a *App) applyIPPrefRun(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "id")
+	if !ok {
+		return
+	}
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	outcome, err := a.ipPref.Apply(r.Context(), id, admin.ID, requestID(r), remoteIP(r))
+	if err != nil {
+		if errors.Is(err, ippref.ErrRunNotFound) {
+			writeError(w, r, http.StatusNotFound, "NOT_FOUND", "测速任务不存在")
+			return
+		}
+		if auditErr := a.ops.Audit(r.Context(), admin.ID, "apply", "ip_preference_run", strconv.FormatInt(id, 10), requestID(r), remoteIP(r), "failed", "APPLY_FAILED"); auditErr != nil {
+			a.logger.Error("audit ip preference apply", "error", auditErr)
+		}
+		writeError(w, r, http.StatusBadRequest, "APPLY_FAILED", err.Error())
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "apply", "ip_preference_run", strconv.FormatInt(id, 10), requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit ip preference apply", "error", auditErr)
+	}
+	writeData(w, r, http.StatusOK, outcome)
 }
 func (a *App) publishRule(w http.ResponseWriter, r *http.Request, operation func(auth.Admin) (rules.Version, error)) {
 	value, err := operation(r.Context().Value(adminKey).(auth.Admin))

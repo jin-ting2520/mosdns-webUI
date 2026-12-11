@@ -11,6 +11,7 @@ import VersionsPage from '@/pages/VersionsPage.vue'
 import UpstreamsPage from '@/pages/UpstreamsPage.vue'
 import SettingsPage from '@/pages/SettingsPage.vue'
 import ConfigPage from '@/pages/ConfigPage.vue'
+import IPPrefPage from '@/pages/IPPrefPage.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const router = createRouter({
@@ -26,6 +27,7 @@ const router = createRouter({
     { path: '/system', name: 'system', component: SystemPage },
     { path: '/upstreams', name: 'upstreams', component: UpstreamsPage },
     { path: '/config', name: 'config', component: ConfigPage },
+    { path: '/ip-pref', name: 'ip-pref', component: IPPrefPage },
     { path: '/settings', name: 'settings', component: SettingsPage },
   ],
 })

@@ -457,3 +457,17 @@ func TestSlowSubscriberIsDisconnected(t *testing.T) {
 		t.Fatalf("slow subscriber retained: %d", count)
 	}
 }
+
+func TestNormalizeClientIP(t *testing.T) {
+	cases := map[string]string{
+		"::ffff:127.0.0.1":  "127.0.0.1",
+		"::ffff:192.0.2.10": "192.0.2.10",
+		"127.0.0.1":         "127.0.0.1",
+		"2001:db8::1":       "2001:db8::1",
+	}
+	for input, want := range cases {
+		if got := normalizeClientIP(input); got != want {
+			t.Fatalf("normalizeClientIP(%q)=%q want %q", input, got, want)
+		}
+	}
+}

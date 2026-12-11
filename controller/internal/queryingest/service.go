@@ -271,6 +271,14 @@ func validateBatch(batch Batch) error {
 	}
 	return nil
 }
+func normalizeClientIP(value string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(value))
+	if err != nil {
+		return value
+	}
+	return addr.Unmap().String()
+}
+
 func validateEvent(e Event) error {
 	if (e.SchemaVersion != 2 && e.SchemaVersion != 3) || len(e.EventID) == 0 || len(e.EventID) > 128 || e.TimestampMS <= 0 {
 		return errors.New("invalid event")
@@ -386,6 +394,7 @@ func (s *Service) persist(ctx context.Context, events []Event) ([]StoredEvent, e
 	stored := make([]StoredEvent, 0, len(events))
 	now := time.Now().UnixMilli()
 	for _, e := range events {
+		e.ClientIP = normalizeClientIP(e.ClientIP)
 		categories, err := json.Marshal(e.SubscriptionCategories)
 		if err != nil {
 			return nil, err
@@ -607,6 +616,7 @@ func (s *Service) Queries(ctx context.Context, q Query) (Page, error) {
 			return Page{}, err
 		}
 		_ = json.Unmarshal([]byte(categories), &e.SubscriptionCategories)
+		e.ClientIP = normalizeClientIP(e.ClientIP)
 		e.CacheHit = hit == 1
 		page.Items = append(page.Items, e)
 	}
@@ -623,6 +633,7 @@ func (s *Service) Queries(ctx context.Context, q Query) (Page, error) {
 
 func queryConditions(q Query) ([]string, []any, error) {
 	if q.ClientIP != "" {
+		q.ClientIP = normalizeClientIP(q.ClientIP)
 		if _, err := netip.ParseAddr(q.ClientIP); err != nil {
 			return nil, nil, errors.New("invalid client_ip")
 		}

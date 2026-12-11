@@ -23,6 +23,7 @@ import (
 	"github.com/managed-dns/controller/internal/auth"
 	"github.com/managed-dns/controller/internal/config"
 	"github.com/managed-dns/controller/internal/coordination"
+	"github.com/managed-dns/controller/internal/geodata"
 	"github.com/managed-dns/controller/internal/ippref"
 	"github.com/managed-dns/controller/internal/mosdnsclient"
 	"github.com/managed-dns/controller/internal/mosdnsconfig"
@@ -32,6 +33,7 @@ import (
 	"github.com/managed-dns/controller/internal/rules"
 	"github.com/managed-dns/controller/internal/storage"
 	"github.com/managed-dns/controller/internal/systemctl"
+	"github.com/managed-dns/controller/internal/upstreamprobe"
 	"github.com/managed-dns/controller/internal/version"
 	"github.com/managed-dns/controller/internal/web"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -48,6 +50,7 @@ type App struct {
 	ops     *operations.Service
 	mosdnsConfig *mosdnsconfig.Service
 	ipPref  *ippref.Service
+	geodata *geodata.Service
 	redirect *netredirect.Manager
 	systemctl *systemctl.Manager
 
@@ -77,7 +80,7 @@ func New(logger *slog.Logger, cfg config.Config, store *storage.Store, client mo
 	if configService != nil {
 		ipPrefConfig = configService
 	}
-	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), mosdnsConfig: configService, ipPref: ippref.New(store.DB(), rulesService, ipPrefConfig, logger), redirect: netredirect.New(logger), systemctl: systemctl.New(), maintenanceDone: make(chan struct{})}
+	return &App{logger: logger, config: cfg, store: store, auth: service, limiter: limiter, rules: rulesService, ingest: ingest, ops: operations.New(store.DB(), cfg.Storage.Path, client, ingest, bindings), mosdnsConfig: configService, ipPref: ippref.New(store.DB(), rulesService, ipPrefConfig, logger), geodata: geodata.New(store.DB(), cfg.Storage.Path, rulesService, logger), redirect: netredirect.New(logger), systemctl: systemctl.New(), maintenanceDone: make(chan struct{})}
 }
 
 func (a *App) PublicHandler() http.Handler {
@@ -132,6 +135,12 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Patch("/devices/{id}", a.requireCSRF(a.updateDevice))
 			protected.Get("/system/status", a.systemStatus)
 			protected.Post("/system/cache/flush", a.requireCSRF(a.flushCaches))
+			protected.Post("/upstreams/probe-pipeline", a.requireCSRF(a.probeUpstreamPipeline))
+			protected.Get("/geodata/status", a.geodataStatus)
+			protected.Put("/geodata/settings", a.requireCSRF(a.updateGeodataSettings))
+			protected.Post("/geodata/update", a.requireCSRF(a.updateGeodata))
+			protected.Get("/geodata/categories", a.geodataCategories)
+			protected.Post("/rule-subscriptions/local", a.requireCSRF(a.createLocalSubscription))
 			protected.Post("/system/restart-mosdns", a.requireCSRF(a.restartMosdns))
 			protected.Get("/upstream-groups", a.upstreamGroups)
 			protected.Post("/upstream-groups", a.requireCSRF(a.createUpstreamGroup))
@@ -197,6 +206,7 @@ func (a *App) StartMaintenance() {
 	})
 	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
 	a.ipPref.StartScheduler(schedulerCtx)
+	a.geodata.StartScheduler(schedulerCtx)
 	go func() {
 		<-a.maintenanceDone
 		cancelScheduler()
@@ -710,8 +720,123 @@ func (a *App) systemStatus(w http.ResponseWriter, r *http.Request) {
 	// 日志队列只提供瞬时深度，不能影响 ingest worker 或 SQLite 写入。
 	writeData(w, r, 200, map[string]any{"controller": version.Info(), "controller_memory_rss_bytes": status.ControllerMemoryRSSBytes, "database": status.Database, "mosdns": status.Mosdns, "mosdns_error": status.MosdnsError, "audit": status.Audit, "audit_error": status.AuditError, "ingest_queue_depth": a.ingest.QueueDepth(), "ingest_persist_failures": persistFailures, "ingest_persist_dropped": persistDropped, "ingest_last_persist_error": lastPersistError, "last_successful_ingest_at": status.LastSuccessfulIngest, "last_retention_at": status.LastRetention})
 }
-func (a *App) restartMosdns(w http.ResponseWriter, r *http.Request) {
+func (a *App) geodataStatus(w http.ResponseWriter, r *http.Request) {
+	status, err := a.geodata.Status(r.Context())
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "GEODATA_STATUS_FAILED", "读取数据库状态失败")
+		return
+	}
+	writeData(w, r, http.StatusOK, status)
+}
+
+func (a *App) updateGeodataSettings(w http.ResponseWriter, r *http.Request) {
+	var settings geodata.Settings
+	if !decodeJSON(w, r, &settings) {
+		return
+	}
 	admin := r.Context().Value(adminKey).(auth.Admin)
+	saved, err := a.geodata.UpdateSettings(r.Context(), settings)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "update", "geodata", "", requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit geodata settings", "error", auditErr)
+	}
+	writeData(w, r, http.StatusOK, saved)
+}
+
+func (a *App) updateGeodata(w http.ResponseWriter, r *http.Request) {
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	if err := a.geodata.StartUpdate(admin.ID); err != nil {
+		writeError(w, r, http.StatusConflict, "GEODATA_BUSY", err.Error())
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "update", "geodata", "manual", requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit geodata update", "error", auditErr)
+	}
+	writeData(w, r, http.StatusAccepted, map[string]any{"started": true})
+}
+
+func (a *App) geodataCategories(w http.ResponseWriter, r *http.Request) {
+	geoSite, err := a.geodata.Categories(r.Context(), "geosite")
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "GEODATA_STATUS_FAILED", "读取 GeoSet 分类失败")
+		return
+	}
+	geoIP, err := a.geodata.Categories(r.Context(), "geoip")
+	if err != nil {
+		writeError(w, r, http.StatusInternalServerError, "GEODATA_STATUS_FAILED", "读取 GeoIP 分类失败")
+		return
+	}
+	writeData(w, r, http.StatusOK, map[string]any{"geosite": geoSite, "geoip": geoIP})
+}
+
+func (a *App) createLocalSubscription(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Name                            string   `json:"name"`
+		Codes                           []string `json:"codes"`
+		UpstreamGroupID                 string   `json:"upstream_group_id"`
+		Priority                        *int     `json:"priority"`
+		ExpectedUpstreamRegistryVersion *uint64  `json:"expected_upstream_registry_version"`
+		RefreshIntervalSeconds          int      `json:"refresh_interval_seconds"`
+		Enabled                         bool     `json:"enabled"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if len(input.Codes) == 0 {
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "请选择至少一个 GeoSet 分类")
+		return
+	}
+	if input.Priority == nil || input.ExpectedUpstreamRegistryVersion == nil {
+		writeError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "路由订阅需要上游组、执行顺序和执行版本")
+		return
+	}
+	patterns, err := a.geodata.GeoSiteDomains(r.Context(), input.Codes)
+	if err != nil {
+		writeError(w, r, http.StatusBadRequest, "GEODATA_UNAVAILABLE", err.Error())
+		return
+	}
+	admin := r.Context().Value(adminKey).(auth.Admin)
+	subscription, published, err := a.rules.CreateManagedSubscription(r.Context(), rules.SubscriptionInput{
+		Category: "route", Action: "upstream", Name: input.Name, DATCode: strings.Join(input.Codes, ","),
+		RefreshIntervalSeconds: input.RefreshIntervalSeconds, Enabled: input.Enabled,
+		UpstreamGroupID: input.UpstreamGroupID, Priority: input.Priority, ExpectedUpstreamRegistryVersion: input.ExpectedUpstreamRegistryVersion,
+	}, "geosite", patterns, admin.ID, requestID(r), remoteIP(r))
+	if errors.Is(err, mosdnsclient.ErrUnknown) {
+		writeData(w, r, http.StatusAccepted, map[string]any{"subscription": subscription, "version": published})
+		return
+	}
+	if errors.Is(err, mosdnsclient.ErrConflict) {
+		writeError(w, r, http.StatusConflict, "VERSION_CONFLICT", "上游注册表已变更，请刷新后重试")
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":      map[string]any{"code": "SUBSCRIPTION_CREATE_FAILED", "message": err.Error()},
+			"request_id": r.Context().Value(requestIDKey),
+		})
+		return
+	}
+	if auditErr := a.ops.Audit(r.Context(), admin.ID, "create", "rule_subscription", strconv.FormatInt(subscription.ID, 10), requestID(r), remoteIP(r), "success", ""); auditErr != nil {
+		a.logger.Error("audit local subscription create", "error", auditErr)
+	}
+	writeData(w, r, http.StatusOK, map[string]any{"subscription": subscription, "version": published})
+}
+
+func (a *App) probeUpstreamPipeline(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Addr string `json:"addr"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	result := upstreamprobe.Probe(r.Context(), input.Addr)
+	writeData(w, r, http.StatusOK, result)
+}
+
+func (a *App) restartMosdns(w http.ResponseWriter, r *http.Request) {	admin := r.Context().Value(adminKey).(auth.Admin)
 	if err := a.systemctl.Restart(r.Context()); err != nil {
 		a.logger.Error("restart mosdns failed", "error", err)
 		if auditErr := a.ops.Audit(r.Context(), admin.ID, "restart", "mosdns", systemctl.MosdnsUnit, requestID(r), remoteIP(r), "failed", "RESTART_FAILED"); auditErr != nil {
@@ -1684,8 +1809,16 @@ func chineseErrorMessage(code, message string) string {
 		return "mosdns 服务不可用"
 	case "SETTINGS_APPLY_FAILED":
 		return "设置应用失败"
+	case "GEODATA_UNAVAILABLE", "GEODATA_STATUS_FAILED", "GEODATA_BUSY":
+		if message != "" {
+			return message
+		}
+		return "数据库操作失败"
 	case "SUBSCRIPTION_CREATE_FAILED", "SUBSCRIPTION_UPLOAD_FAILED", "SUBSCRIPTION_UPDATE_FAILED", "SUBSCRIPTION_REFRESH_FAILED", "SUBSCRIPTION_DELETE_FAILED":
-		return "订阅源操作失败"
+		if message == "" {
+			return "订阅源操作失败"
+		}
+		return message
 	default:
 		return "请求处理失败"
 	}

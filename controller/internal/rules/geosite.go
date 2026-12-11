@@ -356,3 +356,45 @@ func readPBBytes(data []byte, pos int) ([]byte, int, error) {
 	end := next + int(length)
 	return data[next:end], end, nil
 }
+
+// GeoSiteCategory describes one geosite category and its usable domain count.
+type GeoSiteCategory struct {
+	Code  string `json:"code"`
+	Count int    `json:"count"`
+}
+
+// ParseGeoSiteCategories lists all categories in a geosite.dat file. Only
+// categories with usable Domain/Full entries are returned.
+func ParseGeoSiteCategories(body []byte) ([]GeoSiteCategory, error) {
+	if len(body) == 0 || len(body) > maxSubscriptionSize {
+		return nil, errors.New("subscription file must contain 1..20971520 bytes")
+	}
+	if detectDATKind(body) != datKindGeoSite {
+		return nil, errors.New("file is not a v2ray geosite.dat")
+	}
+	entries, err := decodeGeoSiteList(body)
+	if err != nil {
+		return nil, fmt.Errorf("parse geosite .dat: %w", err)
+	}
+	out := make([]GeoSiteCategory, 0, len(entries))
+	for _, entry := range entries {
+		count := 0
+		for _, domain := range entry.domains {
+			if domain.typ != 2 && domain.typ != 3 {
+				continue
+			}
+			if _, err := normalize(domain.value, "domain"); err == nil {
+				count++
+			}
+		}
+		if count > 0 {
+			out = append(out, GeoSiteCategory{Code: entry.code, Count: count})
+		}
+	}
+	return out, nil
+}
+
+// GeoSiteDomains extracts suffix domains for the requested category codes.
+func GeoSiteDomains(body []byte, codes []string) ([]string, error) {
+	return parseGeoSiteDAT(body, codes)
+}

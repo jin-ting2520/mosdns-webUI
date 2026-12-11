@@ -103,11 +103,12 @@ type NegativeCacheConfig struct {
 	TTL     uint32 `json:"ttl"`
 }
 type Upstream struct {
-	Tag       string `json:"tag"`
-	Addr      string `json:"addr"`
-	Priority  int    `json:"priority"`
-	Weight    int    `json:"weight"`
-	TimeoutMS int    `json:"timeout_ms"`
+	Tag            string `json:"tag"`
+	Addr           string `json:"addr"`
+	Priority       int    `json:"priority"`
+	Weight         int    `json:"weight"`
+	TimeoutMS      int    `json:"timeout_ms"`
+	EnablePipeline bool   `json:"enable_pipeline,omitempty"`
 }
 type AddressFamilySnapshot struct {
 	Version                uint64 `json:"version"`

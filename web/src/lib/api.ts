@@ -10,7 +10,7 @@ export interface QueryEvent { id: number; event_id: string; timestamp_unix_ms: n
 export interface AnswerDiagnostics { answer_ips: string[]; answer_records: string[] }
 export type QueryParams = Record<string, string | number | boolean | undefined>
 export interface Device { id: number; ip: string; mac: string; hostname: string; display_name: string; note: string; source: string; first_seen_at_ms: number; last_seen_at_ms: number; query_count_24h: number }
-export interface Upstream { tag: string; addr: string; priority: number; weight: number; timeout_ms: number }
+export interface Upstream { tag: string; addr: string; priority: number; weight: number; timeout_ms: number; enable_pipeline?: boolean }
 export interface UpstreamProtection { global_max_in_flight: number; default_group_max_in_flight: number; default_group_query_timeout_ms: number; overload_action: 'servfail' | 'refused' | 'drop' }
 export interface RuntimeConcurrency { in_flight: number; limit: number }
 export interface UpstreamGroupRuntime extends RuntimeConcurrency { id: string; name: string; enabled: boolean }
@@ -21,7 +21,7 @@ export interface Settings extends UpstreamProtection { cache_enabled: boolean; c
 export interface UpstreamGroupWrite { expected_current_version: number; group: UpstreamGroup }
 export interface VersionPrecondition { expected_current_version: number }
 export interface SubscriptionBinding { id: number; upstream_group_id: string; priority: number }
-export interface RuleSubscription { id: number; category: string; action: string; kind: 'url' | 'upload'; format?: 'text' | 'dat'; dat_code?: string; name: string; source_url: string; refresh_interval_seconds: number; enabled: boolean; rule_count: number; last_checked_at_ms: number; last_success_at_ms: number; last_error: string; created_at_ms: number; updated_at_ms: number; binding?: SubscriptionBinding }
+export interface RuleSubscription { id: number; category: string; action: string; kind: 'url' | 'upload'; format?: 'text' | 'dat'; dat_code?: string; managed_dataset?: string; name: string; source_url: string; refresh_interval_seconds: number; enabled: boolean; rule_count: number; last_checked_at_ms: number; last_success_at_ms: number; last_error: string; created_at_ms: number; updated_at_ms: number; binding?: SubscriptionBinding }
 export interface RuleSubscriptionInput { category: string; action: string; name: string; source_url: string; format?: 'text' | 'dat'; dat_code?: string; refresh_interval_seconds: number; enabled: boolean; upstream_group_id?: string; priority?: number; expected_upstream_registry_version?: number }
 export interface SubscriptionBindingInput { upstream_group_id: string; priority: number; expected_upstream_registry_version: number }
 export interface DashboardSummary { query_count: number; last_hour_query_count: number; recent_qps: number; average_latency_us: number; p95_latency_us: number; p95_sample_count: number; max_latency_us: number; error_count: number; processing_error_count: number; success_count: number; negative_answer_count: number; policy_block_count: number; cache_hit_count: number }
@@ -83,6 +83,12 @@ export interface IPPrefRun { id: number; kind: 'cloudflare' | 'github'; status: 
 export interface IPPrefApplyOutcome { kind: string; applied: boolean; config_version: number; config_sha256: string; reload_ms: number; plugin_count: number; rule_count: number; message?: string }
 export interface IPPrefAppliedState { run_id: number; applied_at_ms: number }
 
+export interface GeodataCategory { code: string; count: number }
+export interface GeodataDatasetStatus { name: string; source_url: string; content_sha256: string; size_bytes: number; updated_at_ms: number; categories: GeodataCategory[]; error?: string }
+export interface GeodataSettings { enabled: boolean; update_hour: number; geoip_type: 'full' | 'lite'; github_proxy: string; geosite_url: string; geoip_url: string; refresh_ad_sources: boolean }
+export interface GeodataStatus { settings: GeodataSettings; datasets: Record<string, GeodataDatasetStatus>; updating: boolean; last_error?: string }
+export interface LocalSubscriptionInput { name?: string; codes: string[]; upstream_group_id: string; priority: number; expected_upstream_registry_version: number; refresh_interval_seconds?: number; enabled?: boolean }
+
 export const api = {
   login: (username: string, password: string) => request<{ csrf_token: string }>('/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
   bootstrapStatus: () => request<{ required: boolean }>('/auth/bootstrap'),
@@ -115,6 +121,12 @@ export const api = {
   rollback: (version: number, expectedUpstreamRegistryVersion: number) => request<Version>(`/rule-versions/${version}/rollback`, { method: 'POST', body: JSON.stringify({ expected_upstream_registry_version: expectedUpstreamRegistryVersion }) }),
   reconcile: () => request<{ state: string }>('/rule-versions/reconcile', { method: 'POST', body: '{}' }),
   restartMosdns: () => request<{ restarted: boolean; unit: string }>('/system/restart-mosdns', { method: 'POST', body: '{}' }),
+  probeUpstreamPipeline: (addr: string) => request<{ supported: boolean; protocol: string; detail: string; rtt_ms?: number }>('/upstreams/probe-pipeline', { method: 'POST', body: JSON.stringify({ addr }) }),
+  geodataStatus: () => request<GeodataStatus>('/geodata/status'),
+  updateGeodataSettings: (settings: GeodataSettings) => request<GeodataSettings>('/geodata/settings', { method: 'PUT', body: JSON.stringify(settings) }),
+  startGeodataUpdate: () => request<{ started: boolean }>('/geodata/update', { method: 'POST', body: '{}' }),
+  geodataCategories: () => request<{ geosite: GeodataCategory[]; geoip: GeodataCategory[] }>('/geodata/categories'),
+  createLocalRuleSubscription: (input: LocalSubscriptionInput) => request<{ subscription: RuleSubscription; version: Version }>('/rule-subscriptions/local', { method: 'POST', body: JSON.stringify(input) }),
   devices: () => request<{ items: Device[] }>('/devices'),
   updateDevice: (id: number, patch: { display_name?: string; note?: string }) => request<Device>(`/devices/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   systemStatus: () => request<SystemStatus>('/system/status'),

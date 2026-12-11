@@ -31,11 +31,12 @@ const (
 )
 
 type Upstream struct {
-	Tag       string `json:"tag" yaml:"tag"`
-	Addr      string `json:"addr" yaml:"addr"`
-	Priority  int    `json:"priority" yaml:"priority"`
-	Weight    int    `json:"weight" yaml:"weight"`
-	TimeoutMS int    `json:"timeout_ms" yaml:"timeout_ms"`
+	Tag            string `json:"tag" yaml:"tag"`
+	Addr           string `json:"addr" yaml:"addr"`
+	Priority       int    `json:"priority" yaml:"priority"`
+	Weight         int    `json:"weight" yaml:"weight"`
+	TimeoutMS      int    `json:"timeout_ms" yaml:"timeout_ms"`
+	EnablePipeline bool   `json:"enable_pipeline,omitempty" yaml:"enable_pipeline,omitempty"`
 }
 
 type RuntimeConfig struct {
@@ -123,6 +124,9 @@ func CanonicalRuntimeConfig(config RuntimeConfig) (RuntimeConfig, error) {
 		default:
 			return RuntimeConfig{}, fmt.Errorf("upstream %d uses an unsupported scheme", i+1)
 		}
+		if item.EnablePipeline && parsed.Scheme != "tcp" && parsed.Scheme != "tls" {
+			return RuntimeConfig{}, fmt.Errorf("upstream %d enable_pipeline only supports tcp/tls upstreams", i+1)
+		}
 	}
 	return config, nil
 }
@@ -201,7 +205,7 @@ func (r *Runtime) Close() error { return r.forward.Close() }
 func forwardUpstreams(items []Upstream) []fastforward.UpstreamConfig {
 	result := make([]fastforward.UpstreamConfig, 0, len(items))
 	for _, item := range items {
-		result = append(result, fastforward.UpstreamConfig{Tag: item.Tag, Addr: item.Addr, QueryTimeout: time.Duration(item.TimeoutMS) * time.Millisecond})
+		result = append(result, fastforward.UpstreamConfig{Tag: item.Tag, Addr: item.Addr, EnablePipeline: item.EnablePipeline, QueryTimeout: time.Duration(item.TimeoutMS) * time.Millisecond})
 	}
 	return result
 }

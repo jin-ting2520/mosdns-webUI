@@ -157,3 +157,11 @@ body {
 .overview-chart-card header span { color: var(--text-color-2); font-size: 12px; }
 .overview-chart-canvas { width: 100%; height: 280px; }
 @media (max-width: 980px) { .overview-charts { grid-template-columns: 1fr; } .overview-chart-canvas { height: 240px; } }
+.pipeline-cell { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.pipeline-cell small { color: var(--text-color-2); font-size: 11px; }
+
+/* geodata update page */
+.geodata-status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; margin: 16px 0; }
+.geodata-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
+.geodata-settings-card { margin-top: 16px; }
+.geodata-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 8px 24px; }

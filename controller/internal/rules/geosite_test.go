@@ -132,8 +132,11 @@ func TestCreateUploadDATSubscription(t *testing.T) {
 		geositeDomainFixture(2, "blocked-one.cn"),
 		geositeDomainFixture(3, "blocked-two.cn"),
 	))
+	priority := 10
+	registryVersion := uint64(1)
 	input := SubscriptionInput{
-		Category: "access", Action: "block", Format: "dat", DATCode: "cn",
+		Category: "route", Action: "upstream", Format: "dat", DATCode: "cn",
+		UpstreamGroupID: "default_dns", Priority: &priority, ExpectedUpstreamRegistryVersion: &registryVersion,
 		RefreshIntervalSeconds: 86400, Enabled: true,
 	}
 	subscription, _, err := service.CreateUploadSubscription(context.Background(), input, "geosite-cn.dat", data, 1, "dat-create", "127.0.0.1")
@@ -157,7 +160,7 @@ func TestCreateUploadDATSubscription(t *testing.T) {
 		t.Fatal("text content with .dat filename was accepted")
 	}
 	if _, _, err := service.CreateUploadSubscription(context.Background(), SubscriptionInput{
-		Category: "access", Action: "block", Format: "dat", DATCode: "",
+		Category: "route", Action: "upstream", Format: "dat", DATCode: "",
 		RefreshIntervalSeconds: 86400, Enabled: true,
 	}, "x.dat", data, 1, "bad3", ""); err == nil {
 		t.Fatal("DAT subscription without dat_code was accepted")
@@ -172,5 +175,40 @@ func TestParseDATRejectsGeoIPFile(t *testing.T) {
 	data := pbBytesField(1, entry)
 	if _, err := parseGeoSiteDAT(data, []string{"cn"}); err == nil || !strings.Contains(err.Error(), "geoip.dat") {
 		t.Fatalf("geoip.dat error = %v", err)
+	}
+}
+
+func TestParseGeoSiteCategories(t *testing.T) {
+	data := geositeListFixture(
+		geositeEntryFixture("cn", geositeDomainFixture(2, "example.cn"), geositeDomainFixture(3, "www.example.cn")),
+		geositeEntryFixture("ads", geositeDomainFixture(2, "ads.example"), geositeDomainFixture(1, `\.regex$`)),
+	)
+	categories, err := ParseGeoSiteCategories(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(categories) != 2 || categories[0].Code != "cn" || categories[0].Count != 2 || categories[1].Count != 1 {
+		t.Fatalf("categories = %+v", categories)
+	}
+}
+
+func TestParseGeoIPCategories(t *testing.T) {
+	cidr := func() []byte {
+		out := pbBytesField(1, []byte{1, 2, 3, 0})
+		return append(out, pbVarintField(2, 24)...)
+	}
+	entry := pbBytesField(1, []byte("cn"))
+	entry = append(entry, pbBytesField(2, cidr())...)
+	entry = append(entry, pbBytesField(2, cidr())...)
+	data := pbBytesField(1, entry)
+	categories, err := ParseGeoIPCategories(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(categories) != 1 || categories[0].Code != "cn" || categories[0].Count != 2 {
+		t.Fatalf("geoip categories = %+v", categories)
+	}
+	if _, err := ParseGeoIPCategories(geositeListFixture(geositeEntryFixture("cn", geositeDomainFixture(2, "example.cn")))); err == nil {
+		t.Fatal("geosite data was accepted as geoip")
 	}
 }

@@ -5839,10 +5839,10 @@ index 0000000..273e764
 +}
 diff --git a/plugin/executable/dynamic_forward/runtime.go b/plugin/executable/dynamic_forward/runtime.go
 new file mode 100644
-index 0000000..4fa58ab
+index 0000000..91cdda6
 --- /dev/null
 +++ b/plugin/executable/dynamic_forward/runtime.go
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,249 @@
 +// Package dynamic_forward provides reusable upstream group runtimes.
 +package dynamic_forward
 +
@@ -5876,11 +5876,12 @@ index 0000000..4fa58ab
 +)
 +
 +type Upstream struct {
-+	Tag       string `json:"tag" yaml:"tag"`
-+	Addr      string `json:"addr" yaml:"addr"`
-+	Priority  int    `json:"priority" yaml:"priority"`
-+	Weight    int    `json:"weight" yaml:"weight"`
-+	TimeoutMS int    `json:"timeout_ms" yaml:"timeout_ms"`
++	Tag            string `json:"tag" yaml:"tag"`
++	Addr           string `json:"addr" yaml:"addr"`
++	Priority       int    `json:"priority" yaml:"priority"`
++	Weight         int    `json:"weight" yaml:"weight"`
++	TimeoutMS      int    `json:"timeout_ms" yaml:"timeout_ms"`
++	EnablePipeline bool   `json:"enable_pipeline,omitempty" yaml:"enable_pipeline,omitempty"`
 +}
 +
 +type RuntimeConfig struct {
@@ -5968,6 +5969,9 @@ index 0000000..4fa58ab
 +		default:
 +			return RuntimeConfig{}, fmt.Errorf("upstream %d uses an unsupported scheme", i+1)
 +		}
++		if item.EnablePipeline && parsed.Scheme != "tcp" && parsed.Scheme != "tls" {
++			return RuntimeConfig{}, fmt.Errorf("upstream %d enable_pipeline only supports tcp/tls upstreams", i+1)
++		}
 +	}
 +	return config, nil
 +}
@@ -6046,7 +6050,7 @@ index 0000000..4fa58ab
 +func forwardUpstreams(items []Upstream) []fastforward.UpstreamConfig {
 +	result := make([]fastforward.UpstreamConfig, 0, len(items))
 +	for _, item := range items {
-+		result = append(result, fastforward.UpstreamConfig{Tag: item.Tag, Addr: item.Addr, QueryTimeout: time.Duration(item.TimeoutMS) * time.Millisecond})
++		result = append(result, fastforward.UpstreamConfig{Tag: item.Tag, Addr: item.Addr, EnablePipeline: item.EnablePipeline, QueryTimeout: time.Duration(item.TimeoutMS) * time.Millisecond})
 +	}
 +	return result
 +}

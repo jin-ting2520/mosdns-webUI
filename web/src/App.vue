@@ -19,6 +19,7 @@ const navigation = [
   { to: '/upstreams', label: '上游 DNS', icon: Network },
   { to: '/config', label: 'mosdns 配置', icon: Wrench },
   { to: '/ip-pref', label: '网络加速', icon: Rocket },
+  { to: '/geodata', label: '数据库更新', icon: Database },
   { to: '/devices', label: '设备列表', icon: Server },
   { to: '/settings', label: '系统设置', icon: Settings },
   { to: '/versions', label: '版本发布', icon: Database },

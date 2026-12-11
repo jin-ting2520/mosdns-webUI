@@ -9,6 +9,7 @@ const registry = ref<UpstreamRegistry | null>(null)
 const loading = ref(false)
 const saving = ref('')
 const flushing = ref('')
+const probing = ref('')
 const showCreate = ref(false)
 const draft = ref(newGroup())
 const baselines = ref<Record<string, string>>({})
@@ -18,7 +19,7 @@ const ecsOptions = [{ label: '关闭', value: 'off' }, { label: '客户端网段
 const bootstrapVersionOptions = [{ label: '双栈（推荐）', value: 46 }, { label: '仅 IPv4（A）', value: 4 }, { label: '仅 IPv6（AAAA）', value: 6 }]
 
 function newGroup(): UpstreamGroup {
-  return { id: '', name: '', enabled: true, mode: 'race', concurrent: 1, max_in_flight: null, query_timeout_ms: null, socks5: '', bootstrap: '', bootstrap_version: 46, ecs: { mode: 'off', mask4: 24, mask6: 48 }, cache: { enabled: true, size: 1024 }, upstreams: [{ tag: 'primary', addr: '', priority: 100, weight: 1, timeout_ms: 1000 }] }
+  return { id: '', name: '', enabled: true, mode: 'race', concurrent: 1, max_in_flight: null, query_timeout_ms: null, socks5: '', bootstrap: '', bootstrap_version: 46, ecs: { mode: 'off', mask4: 24, mask6: 48 }, cache: { enabled: true, size: 1024 }, upstreams: [{ tag: 'primary', addr: '', priority: 100, weight: 1, timeout_ms: 1000, enable_pipeline: false }] }
 }
 function cloneGroup(group: UpstreamGroup): UpstreamGroup { return { ...group, ecs: { ...group.ecs }, cache: { ...group.cache }, upstreams: group.upstreams.map((item) => ({ ...item })) } }
 function serialized(group: UpstreamGroup) { return JSON.stringify(group) }
@@ -43,7 +44,7 @@ function mergeSavedGroup(value: UpstreamRegistry, id: string) {
   baselines.value[id] = serialized(normalized)
 }
 async function load() { loading.value = true; try { applySnapshot(await api.upstreamGroups()) } catch (e) { notify.error(e instanceof Error ? e.message : '无法读取上游组') } finally { loading.value = false } }
-function addNode(group: UpstreamGroup) { if (group.upstreams.length < 16) group.upstreams.push({ tag: `upstream_${group.upstreams.length + 1}`, addr: '', priority: 100, weight: 1, timeout_ms: 1000 }) }
+function addNode(group: UpstreamGroup) { if (group.upstreams.length < 16) group.upstreams.push({ tag: `upstream_${group.upstreams.length + 1}`, addr: '', priority: 100, weight: 1, timeout_ms: 1000, enable_pipeline: false }) }
 function removeNode(group: UpstreamGroup, index: number) { if (group.upstreams.length > 1) group.upstreams.splice(index, 1) }
 function setMaxInFlightOverride(group: UpstreamGroup, enabled: boolean) { group.max_in_flight = enabled ? (registry.value?.protection.default_group_max_in_flight ?? 1) : null }
 function setQueryTimeoutOverride(group: UpstreamGroup, enabled: boolean) { group.query_timeout_ms = enabled ? (registry.value?.protection.default_group_query_timeout_ms ?? 1000) : null }
@@ -62,6 +63,21 @@ async function save(group: UpstreamGroup) { if (!registry.value) return; saving.
 async function create() { if (!registry.value) return; if (hasDirtyGroup()) { notify.warning('请先保存或刷新现有上游组的修改'); return } saving.value = 'create'; try { applySnapshot(await api.createUpstreamGroup({ expected_current_version: registry.value.version, group: cloneGroup(draft.value) })); showCreate.value = false; draft.value = newGroup(); notify.success('上游组已创建') } catch (e) { notify.error(e instanceof Error ? e.message : '创建上游组失败') } finally { saving.value = '' } }
 async function removeGroup(id: string) { if (!registry.value) return; if (hasDirtyGroup(id)) { notify.warning('请先保存或刷新其他上游组的修改'); return } saving.value = id; try { applySnapshot(await api.deleteUpstreamGroup(id, { expected_current_version: registry.value.version })); notify.success('上游组已删除') } catch (e) { notify.error(e instanceof Error ? e.message : '删除上游组失败') } finally { saving.value = '' } }
 async function flush(id: string) { if (!registry.value) return; flushing.value = id; try { await api.flushUpstreamGroup(id, { expected_current_version: registry.value.version }); notify.success('该组缓存已清空') } catch (e) { notify.error(e instanceof Error ? e.message : '清空缓存失败') } finally { flushing.value = '' } }
+async function togglePipeline(node: UpstreamGroup['upstreams'][number]) {
+  if (node.enable_pipeline) { node.enable_pipeline = false; return }
+  if (!node.addr.trim()) { notify.error('请先填写上游 DNS 地址，再开启管线复用'); return }
+  probing.value = node.addr
+  try {
+    const result = await api.probeUpstreamPipeline(node.addr.trim())
+    if (!result.supported) { notify.error(result.detail || '该上游不支持 enable_pipeline', '不支持查询管线'); return }
+    node.enable_pipeline = true
+    notify.success(result.detail || '支持查询管线，已开启 enable_pipeline')
+  } catch (error) {
+    notify.error(error instanceof Error ? error.message : '检测上游查询管线失败')
+  } finally {
+    probing.value = ''
+  }
+}
 function openCreate() { if (hasDirtyGroup()) { notify.warning('请先保存或刷新现有上游组的修改'); return } draft.value = newGroup(); showCreate.value = true }
 onMounted(load)
 </script>
@@ -98,8 +114,8 @@ onMounted(load)
           <NFormItem v-if="group.ecs.mode === 'fixed_subnet'" label="固定 IPv4 网段"><NInput v-model:value="group.ecs.preset4" placeholder="203.0.113.0/24" /></NFormItem>
           <NFormItem v-if="group.ecs.mode === 'fixed_subnet'" label="固定 IPv6 网段"><NInput v-model:value="group.ecs.preset6" placeholder="2001:db8::/48" /></NFormItem>
         </div>
-        <div class="group-node-heading"><h2>上游节点</h2><NButton size="small" secondary :disabled="group.upstreams.length >= 16" @click="addNode(group)"><template #icon><Plus /></template>添加节点</NButton></div>
-        <div class="table-wrap upstream-table-wrap"><table><thead><tr><th>标签</th><th>DNS 地址</th><th>优先级</th><th>权重</th><th>超时（ms）</th><th></th></tr></thead><tbody><tr v-for="(node, index) in group.upstreams" :key="index"><td><NInput v-model:value="node.tag" /></td><td><NInput v-model:value="node.addr" placeholder="8.8.8.8 或 https://.../dns-query" /></td><td><NInputNumber v-model:value="node.priority" :min="1" :max="1000" /></td><td><NInputNumber v-model:value="node.weight" :min="1" :max="100" /></td><td><NInputNumber v-model:value="node.timeout_ms" :min="100" :max="4000" :step="100" /></td><td><NTooltip><template #trigger><NButton type="error" quaternary :disabled="group.upstreams.length === 1" aria-label="移除节点" @click="removeNode(group, index)"><template #icon><Trash2 /></template></NButton></template>移除节点</NTooltip></td></tr></tbody></table></div>
+        <p class="field-hint">enable_pipeline 仅支持 tcp://、tls:// 上游；开启前会先发送两个背靠背的 DNS 查询检测该服务器是否支持查询管线，检测失败不会开启。</p><div class="group-node-heading"><h2>上游节点</h2><NButton size="small" secondary :disabled="group.upstreams.length >= 16" @click="addNode(group)"><template #icon><Plus /></template>添加节点</NButton></div>
+        <div class="table-wrap upstream-table-wrap"><table><thead><tr><th>标签</th><th>DNS 地址</th><th>优先级</th><th>权重</th><th>超时（ms）</th><th>管线复用</th><th></th></tr></thead><tbody><tr v-for="(node, index) in group.upstreams" :key="index"><td><NInput v-model:value="node.tag" /></td><td><NInput v-model:value="node.addr" placeholder="8.8.8.8 或 https://.../dns-query" /></td><td><NInputNumber v-model:value="node.priority" :min="1" :max="1000" /></td><td><NInputNumber v-model:value="node.weight" :min="1" :max="100" /></td><td><NInputNumber v-model:value="node.timeout_ms" :min="100" :max="4000" :step="100" /></td><td class="pipeline-cell"><NSwitch size="small" :value="Boolean(node.enable_pipeline)" :loading="probing === node.addr" @update:value="() => togglePipeline(node)" /><small>tcp/tls</small></td><td><NTooltip><template #trigger><NButton type="error" quaternary :disabled="group.upstreams.length === 1" aria-label="移除节点" @click="removeNode(group, index)"><template #icon><Trash2 /></template></NButton></template>移除节点</NTooltip></td></tr></tbody></table></div>
         <div class="group-save-action"><NButton type="primary" :disabled="!isDirty(group)" :loading="saving === group.id" @click="save(group)"><template #icon><Save /></template>保存并热加载</NButton></div>
       </NCard>
       </div>
@@ -123,8 +139,8 @@ onMounted(load)
         <NFormItem v-if="draft.ecs.mode === 'fixed_subnet'" label="固定 IPv4 网段"><NInput v-model:value="draft.ecs.preset4" placeholder="203.0.113.0/24" /></NFormItem>
         <NFormItem v-if="draft.ecs.mode === 'fixed_subnet'" label="固定 IPv6 网段"><NInput v-model:value="draft.ecs.preset6" placeholder="2001:db8::/48" /></NFormItem>
       </div>
-      <div class="group-node-heading"><h2>初始节点</h2><NButton size="small" secondary :disabled="draft.upstreams.length >= 16" @click="addNode(draft)"><template #icon><Plus /></template>添加节点</NButton></div>
-      <div class="table-wrap upstream-table-wrap"><table><thead><tr><th>标签</th><th>DNS 地址</th><th>优先级</th><th>权重</th><th>超时（ms）</th><th></th></tr></thead><tbody><tr v-for="(node, index) in draft.upstreams" :key="index"><td><NInput v-model:value="node.tag" /></td><td><NInput v-model:value="node.addr" placeholder="8.8.8.8 或 https://.../dns-query" /></td><td><NInputNumber v-model:value="node.priority" :min="1" :max="1000" /></td><td><NInputNumber v-model:value="node.weight" :min="1" :max="100" /></td><td><NInputNumber v-model:value="node.timeout_ms" :min="100" :max="4000" :step="100" /></td><td><NTooltip><template #trigger><NButton type="error" quaternary :disabled="draft.upstreams.length === 1" aria-label="移除节点" @click="removeNode(draft, index)"><template #icon><Trash2 /></template></NButton></template>移除节点</NTooltip></td></tr></tbody></table></div>
+      <p class="field-hint">enable_pipeline 仅支持 tcp://、tls:// 上游，开启前会做查询管线检测。</p><div class="group-node-heading"><h2>初始节点</h2><NButton size="small" secondary :disabled="draft.upstreams.length >= 16" @click="addNode(draft)"><template #icon><Plus /></template>添加节点</NButton></div>
+      <div class="table-wrap upstream-table-wrap"><table><thead><tr><th>标签</th><th>DNS 地址</th><th>优先级</th><th>权重</th><th>超时（ms）</th><th>管线复用</th><th></th></tr></thead><tbody><tr v-for="(node, index) in draft.upstreams" :key="index"><td><NInput v-model:value="node.tag" /></td><td><NInput v-model:value="node.addr" placeholder="8.8.8.8 或 https://.../dns-query" /></td><td><NInputNumber v-model:value="node.priority" :min="1" :max="1000" /></td><td><NInputNumber v-model:value="node.weight" :min="1" :max="100" /></td><td><NInputNumber v-model:value="node.timeout_ms" :min="100" :max="4000" :step="100" /></td><td class="pipeline-cell"><NSwitch size="small" :value="Boolean(node.enable_pipeline)" :loading="probing === node.addr" @update:value="() => togglePipeline(node)" /><small>tcp/tls</small></td><td><NTooltip><template #trigger><NButton type="error" quaternary :disabled="draft.upstreams.length === 1" aria-label="移除节点" @click="removeNode(draft, index)"><template #icon><Trash2 /></template></NButton></template>移除节点</NTooltip></td></tr></tbody></table></div>
       <div class="modal-actions"><NButton @click="showCreate = false">取消</NButton><NButton type="primary" :loading="saving === 'create'" @click="create">创建并热加载</NButton></div>
     </NModal>
   </section>

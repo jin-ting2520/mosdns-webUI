@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const baselineVersion = 5
+const baselineVersion = 6
 
 var ErrLegacySchema = errors.New("existing controller database uses an unsupported schema; a new empty database is required")
 
@@ -35,6 +35,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if err := s.migrateV4ToV5(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV5ToV6(ctx); err != nil {
+				return err
+			}
 		case 2:
 			if err := s.migrateV2ToV3(ctx); err != nil {
 				return err
@@ -45,6 +48,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if err := s.migrateV4ToV5(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV5ToV6(ctx); err != nil {
+				return err
+			}
 		case 3:
 			if err := s.migrateV3ToV4(ctx); err != nil {
 				return err
@@ -52,8 +58,18 @@ func (s *Store) Migrate(ctx context.Context) error {
 			if err := s.migrateV4ToV5(ctx); err != nil {
 				return err
 			}
+			if err := s.migrateV5ToV6(ctx); err != nil {
+				return err
+			}
 		case 4:
 			if err := s.migrateV4ToV5(ctx); err != nil {
+				return err
+			}
+			if err := s.migrateV5ToV6(ctx); err != nil {
+				return err
+			}
+		case 5:
+			if err := s.migrateV5ToV6(ctx); err != nil {
 				return err
 			}
 		case baselineVersion:
@@ -115,6 +131,14 @@ func (s *Store) verifyBaseline(ctx context.Context) error {
 	var datCodeColumn int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('rule_subscriptions') WHERE name='dat_code'`).Scan(&datCodeColumn); err != nil || datCodeColumn != 1 {
 		return fmt.Errorf("%w (missing rule_subscriptions.dat_code)", ErrLegacySchema)
+	}
+	var managedDatasetColumn int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('rule_subscriptions') WHERE name='managed_dataset'`).Scan(&managedDatasetColumn); err != nil || managedDatasetColumn != 1 {
+		return fmt.Errorf("%w (missing rule_subscriptions.managed_dataset)", ErrLegacySchema)
+	}
+	var managedDatasetsTable int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='managed_datasets'`).Scan(&managedDatasetsTable); err != nil || managedDatasetsTable != 1 {
+		return fmt.Errorf("%w (missing managed_datasets)", ErrLegacySchema)
 	}
 	var ipPrefTable int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ip_pref_runs'`).Scan(&ipPrefTable); err != nil || ipPrefTable != 1 {
@@ -212,7 +236,7 @@ var baselineSchema = []string{
 	`CREATE INDEX idx_domain_rules_category ON domain_rules(category,action,enabled)`,
 	`CREATE INDEX idx_domain_rules_pattern ON domain_rules(normalized_pattern)`,
 	`CREATE INDEX idx_domain_rules_upstream_group ON domain_rules(upstream_group_id) WHERE upstream_group_id IS NOT NULL`,
-	`CREATE TABLE rule_subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL CHECK(category IN ('access','route')), action TEXT NOT NULL CHECK((category='access' AND action IN ('allow','block')) OR (category='route' AND action='upstream')), kind TEXT NOT NULL CHECK(kind IN ('url','upload')), format TEXT NOT NULL DEFAULT 'text' CHECK(format IN ('text','dat')), dat_code TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, source_url TEXT NOT NULL DEFAULT '', refresh_interval_seconds INTEGER NOT NULL DEFAULT 86400 CHECK(refresh_interval_seconds BETWEEN 900 AND 2592000), enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), content_checksum TEXT NOT NULL DEFAULT '', rule_count INTEGER NOT NULL DEFAULT 0, last_checked_at_ms INTEGER NOT NULL DEFAULT 0, last_success_at_ms INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, domains_json BLOB NOT NULL)`,
+	`CREATE TABLE rule_subscriptions (id INTEGER PRIMARY KEY AUTOINCREMENT, category TEXT NOT NULL CHECK(category IN ('access','route')), action TEXT NOT NULL CHECK((category='access' AND action IN ('allow','block')) OR (category='route' AND action='upstream')), kind TEXT NOT NULL CHECK(kind IN ('url','upload')), format TEXT NOT NULL DEFAULT 'text' CHECK(format IN ('text','dat')), dat_code TEXT NOT NULL DEFAULT '', managed_dataset TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, source_url TEXT NOT NULL DEFAULT '', refresh_interval_seconds INTEGER NOT NULL DEFAULT 86400 CHECK(refresh_interval_seconds BETWEEN 900 AND 2592000), enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), content_checksum TEXT NOT NULL DEFAULT '', rule_count INTEGER NOT NULL DEFAULT 0, last_checked_at_ms INTEGER NOT NULL DEFAULT 0, last_success_at_ms INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, domains_json BLOB NOT NULL)`,
 	`CREATE INDEX idx_rule_subscriptions_due ON rule_subscriptions(kind,enabled,last_checked_at_ms)`,
 	`CREATE TABLE subscription_bindings (id INTEGER PRIMARY KEY AUTOINCREMENT, subscription_id INTEGER NOT NULL UNIQUE REFERENCES rule_subscriptions(id) ON DELETE CASCADE, upstream_group_id TEXT NOT NULL CHECK(length(trim(upstream_group_id))>0), priority INTEGER NOT NULL DEFAULT 100 CHECK(priority BETWEEN 0 AND 1000), created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)`,
 	`CREATE INDEX idx_subscription_bindings_group ON subscription_bindings(upstream_group_id)`,
@@ -276,6 +300,39 @@ func (s *Store) migrateV4ToV5(ctx context.Context) error {
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=4`, baselineVersion); err != nil {
 		return fmt.Errorf("migrate controller schema v4 to v5: %w", err)
+	}
+	return tx.Commit()
+}
+
+// geodataSchema stores downloaded GeoIP/GeoSite database metadata. The actual
+// files live in <controller data dir>/datasets so they can be parsed by the
+// controller and re-used for local geosite subscriptions.
+var geodataSchema = []string{
+	`CREATE TABLE IF NOT EXISTS managed_datasets (name TEXT PRIMARY KEY CHECK(name IN ('geosite','geoip')), source_url TEXT NOT NULL DEFAULT '', content_sha256 TEXT NOT NULL DEFAULT '', size_bytes INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL DEFAULT 0, categories_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '')`,
+}
+
+func init() {
+	baselineSchema = append(baselineSchema, geodataSchema...)
+}
+
+// migrateV5ToV6 adds managed GeoIP/GeoSite dataset metadata and marks
+// subscriptions whose domains come from a managed dataset.
+func (s *Store) migrateV5ToV6(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE rule_subscriptions ADD COLUMN managed_dataset TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("migrate controller schema v5 to v6: %w", err)
+	}
+	for _, statement := range geodataSchema {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("migrate controller schema v5 to v6: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE schema_migrations SET version=? WHERE version=5`, baselineVersion); err != nil {
+		return fmt.Errorf("migrate controller schema v5 to v6: %w", err)
 	}
 	return tx.Commit()
 }

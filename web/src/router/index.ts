@@ -12,6 +12,7 @@ import UpstreamsPage from '@/pages/UpstreamsPage.vue'
 import SettingsPage from '@/pages/SettingsPage.vue'
 import ConfigPage from '@/pages/ConfigPage.vue'
 import IPPrefPage from '@/pages/IPPrefPage.vue'
+import GeoDataPage from '@/pages/GeoDataPage.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const router = createRouter({
@@ -28,6 +29,7 @@ const router = createRouter({
     { path: '/upstreams', name: 'upstreams', component: UpstreamsPage },
     { path: '/config', name: 'config', component: ConfigPage },
     { path: '/ip-pref', name: 'ip-pref', component: IPPrefPage },
+    { path: '/geodata', name: 'geodata', component: GeoDataPage },
     { path: '/settings', name: 'settings', component: SettingsPage },
   ],
 })

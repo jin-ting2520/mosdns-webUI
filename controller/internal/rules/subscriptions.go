@@ -33,6 +33,7 @@ type Subscription struct {
 	Kind                   string               `json:"kind"`
 	Format                 string               `json:"format"`
 	DATCode                string               `json:"dat_code,omitempty"`
+	ManagedDataset         string               `json:"managed_dataset,omitempty"`
 	Name                   string               `json:"name"`
 	SourceURL              string               `json:"source_url"`
 	RefreshIntervalSeconds int                  `json:"refresh_interval_seconds"`
@@ -60,6 +61,7 @@ type SubscriptionInput struct {
 	Name                            string  `json:"name"`
 	Format                          string  `json:"format,omitempty"`
 	DATCode                         string  `json:"dat_code,omitempty"`
+	ManagedDataset                  string  `json:"managed_dataset,omitempty"`
 	SourceURL                       string  `json:"source_url"`
 	RefreshIntervalSeconds          int     `json:"refresh_interval_seconds"`
 	Enabled                         bool    `json:"enabled"`
@@ -75,7 +77,7 @@ type BindingInput struct {
 }
 
 func (s *Service) Subscriptions(ctx context.Context, category, action string) ([]Subscription, error) {
-	query := `SELECT s.id,s.category,s.action,s.kind,s.format,s.dat_code,s.name,s.source_url,s.refresh_interval_seconds,s.enabled,s.rule_count,s.last_checked_at_ms,s.last_success_at_ms,s.last_error,s.created_at_ms,s.updated_at_ms,b.id,COALESCE(b.upstream_group_id,''),COALESCE(b.priority,0),COALESCE(b.created_at_ms,0),COALESCE(b.updated_at_ms,0) FROM rule_subscriptions s LEFT JOIN subscription_bindings b ON b.subscription_id=s.id`
+	query := `SELECT s.id,s.category,s.action,s.kind,s.format,s.dat_code,s.managed_dataset,s.name,s.source_url,s.refresh_interval_seconds,s.enabled,s.rule_count,s.last_checked_at_ms,s.last_success_at_ms,s.last_error,s.created_at_ms,s.updated_at_ms,b.id,COALESCE(b.upstream_group_id,''),COALESCE(b.priority,0),COALESCE(b.created_at_ms,0),COALESCE(b.updated_at_ms,0) FROM rule_subscriptions s LEFT JOIN subscription_bindings b ON b.subscription_id=s.id`
 	args := []any{}
 	if category != "" || action != "" {
 		if !validAction(category, action) {
@@ -97,7 +99,7 @@ func (s *Service) Subscriptions(ctx context.Context, category, action string) ([
 		var group string
 		var priority int
 		var bindingCreatedAtMS, bindingUpdatedAtMS int64
-		if err := rows.Scan(&item.ID, &item.Category, &item.Action, &item.Kind, &item.Format, &item.DATCode, &item.Name, &item.SourceURL, &item.RefreshIntervalSeconds, &item.Enabled, &item.RuleCount, &item.LastCheckedAtMS, &item.LastSuccessAtMS, &item.LastError, &item.CreatedAtMS, &item.UpdatedAtMS, &bindingID, &group, &priority, &bindingCreatedAtMS, &bindingUpdatedAtMS); err != nil {
+		if err := rows.Scan(&item.ID, &item.Category, &item.Action, &item.Kind, &item.Format, &item.DATCode, &item.ManagedDataset, &item.Name, &item.SourceURL, &item.RefreshIntervalSeconds, &item.Enabled, &item.RuleCount, &item.LastCheckedAtMS, &item.LastSuccessAtMS, &item.LastError, &item.CreatedAtMS, &item.UpdatedAtMS, &bindingID, &group, &priority, &bindingCreatedAtMS, &bindingUpdatedAtMS); err != nil {
 			return nil, err
 		}
 		if bindingID.Valid {
@@ -109,6 +111,9 @@ func (s *Service) Subscriptions(ctx context.Context, category, action string) ([
 }
 
 func (s *Service) CreateURLSubscription(ctx context.Context, input SubscriptionInput, adminID int64, requestID, ip string) (Subscription, Version, error) {
+	if normalizedFormat(input.Format) == "dat" && input.Category != "route" {
+		return Subscription{}, Version{}, errors.New("V2Ray geosite.dat 仅支持路由规则订阅")
+	}
 	if input.RefreshIntervalSeconds == 0 {
 		input.RefreshIntervalSeconds = int((24 * time.Hour).Seconds())
 	}
@@ -157,6 +162,13 @@ func (s *Service) createSubscription(ctx context.Context, input SubscriptionInpu
 	if err != nil {
 		return Subscription{}, Version{}, err
 	}
+	return s.createSubscriptionWithPatterns(ctx, input, kind, body, patterns, adminID, requestID, ip)
+}
+
+func (s *Service) createSubscriptionWithPatterns(ctx context.Context, input SubscriptionInput, kind string, body []byte, patterns []string, adminID int64, requestID, ip string) (Subscription, Version, error) {
+	if normalizedFormat(input.Format) == "dat" && input.Category != "route" {
+		return Subscription{}, Version{}, errors.New("V2Ray geosite.dat 仅支持路由规则订阅")
+	}
 	s.bindings.Lock()
 	defer s.bindings.Unlock()
 	s.mu.Lock()
@@ -174,7 +186,7 @@ func (s *Service) createSubscription(ctx context.Context, input SubscriptionInpu
 		return Subscription{}, Version{}, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `INSERT INTO rule_subscriptions(category,action,kind,format,dat_code,name,source_url,refresh_interval_seconds,enabled,content_checksum,rule_count,last_checked_at_ms,last_success_at_ms,last_error,created_at_ms,updated_at_ms,domains_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, input.Category, input.Action, kind, normalizedFormat(input.Format), strings.TrimSpace(input.DATCode), strings.TrimSpace(input.Name), input.SourceURL, input.RefreshIntervalSeconds, input.Enabled, checksum(body), len(patterns), now, now, "", now, now, domains)
+	result, err := tx.ExecContext(ctx, `INSERT INTO rule_subscriptions(category,action,kind,format,dat_code,managed_dataset,name,source_url,refresh_interval_seconds,enabled,content_checksum,rule_count,last_checked_at_ms,last_success_at_ms,last_error,created_at_ms,updated_at_ms,domains_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, input.Category, input.Action, kind, normalizedFormat(input.Format), strings.TrimSpace(input.DATCode), strings.TrimSpace(input.ManagedDataset), strings.TrimSpace(input.Name), input.SourceURL, input.RefreshIntervalSeconds, input.Enabled, checksum(body), len(patterns), now, now, "", now, now, domains)
 	if err != nil {
 		return Subscription{}, Version{}, err
 	}
@@ -211,8 +223,94 @@ func (s *Service) createSubscription(ctx context.Context, input SubscriptionInpu
 	return item, version, err
 }
 
-func (s *Service) RefreshSubscription(ctx context.Context, id int64, adminID int64, requestID, ip string) (Subscription, *Version, error) {
+// CreateManagedSubscription creates a route subscription whose domains are
+// extracted from the controller-managed geosite.dat database. It is refreshed
+// automatically after the database is updated.
+func (s *Service) CreateManagedSubscription(ctx context.Context, input SubscriptionInput, dataset string, patterns []string, adminID int64, requestID, ip string) (Subscription, Version, error) {
+	if dataset != "geosite" {
+		return Subscription{}, Version{}, errors.New("unsupported managed dataset")
+	}
+	if input.Category != "route" || input.Action != "upstream" {
+		return Subscription{}, Version{}, errors.New("V2Ray geosite.dat 仅支持路由规则订阅")
+	}
+	if len(patterns) == 0 {
+		return Subscription{}, Version{}, errors.New("selected geosite categories contain no usable domains")
+	}
+	if input.RefreshIntervalSeconds == 0 {
+		input.RefreshIntervalSeconds = int((24 * time.Hour).Seconds())
+	}
+	input.Format = "dat"
+	input.ManagedDataset = dataset
+	input.SourceURL = ""
+	if strings.TrimSpace(input.Name) == "" {
+		input.Name = "geosite:" + strings.TrimSpace(input.DATCode)
+	}
+	if err := validateSubscriptionInput(input, "upload"); err != nil {
+		return Subscription{}, Version{}, err
+	}
+	body, err := json.Marshal(patterns)
+	if err != nil {
+		return Subscription{}, Version{}, err
+	}
+	return s.createSubscriptionWithPatterns(ctx, input, "upload", body, patterns, adminID, requestID, ip)
+}
+
+// UpdateManagedSubscriptionDomains replaces the domains of a managed
+// subscription after its dataset is refreshed and republishes the snapshot.
+func (s *Service) UpdateManagedSubscriptionDomains(ctx context.Context, id int64, patterns []string, adminID int64, requestID, ip string) (Version, error) {
+	if len(patterns) == 0 {
+		return Version{}, errors.New("managed subscription domains must not be empty")
+	}
+	s.bindings.Lock()
+	defer s.bindings.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	item, err := s.subscription(ctx, id)
+	if err != nil {
+		return Version{}, err
+	}
+	if item.ManagedDataset == "" {
+		return Version{}, errors.New("subscription is not managed by a dataset")
+	}
+	var previous []byte
+	if err := s.store.DB().QueryRowContext(ctx, `SELECT domains_json FROM rule_subscriptions WHERE id=?`, id).Scan(&previous); err != nil {
+		return Version{}, err
+	}
+	domains, err := json.Marshal(patterns)
+	if err != nil {
+		return Version{}, err
+	}
+	now := time.Now().UnixMilli()
+	if _, err := s.store.DB().ExecContext(ctx, `UPDATE rule_subscriptions SET content_checksum=?,rule_count=?,last_checked_at_ms=?,last_success_at_ms=?,last_error='',updated_at_ms=?,domains_json=? WHERE id=?`, checksum(domains), len(patterns), now, now, now, domains, id); err != nil {
+		return Version{}, err
+	}
+	restore := func() error {
+		_, restoreErr := s.store.DB().ExecContext(ctx, `UPDATE rule_subscriptions SET domains_json=?,rule_count=?,updated_at_ms=? WHERE id=?`, previous, item.RuleCount, item.UpdatedAtMS, id)
+		return restoreErr
+	}
+	all, err := s.allRules(ctx)
+	if err != nil {
+		return Version{}, s.restoreSubscriptionMutation(ctx, Version{}, err, restore)
+	}
+	return s.publish(ctx, all, adminID, requestID, ip, 0)
+}
+
+// ManagedSubscriptions returns subscriptions backed by the managed dataset.
+func (s *Service) ManagedSubscriptions(ctx context.Context, dataset string) ([]Subscription, error) {
+	items, err := s.Subscriptions(ctx, "", "")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Subscription, 0)
+	for _, item := range items {
+		if item.ManagedDataset == dataset {
+			out = append(out, item)
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) RefreshSubscription(ctx context.Context, id int64, adminID int64, requestID, ip string) (Subscription, *Version, error) {	item, err := s.subscription(ctx, id)
 	if err != nil {
 		return Subscription{}, nil, err
 	}
@@ -342,7 +440,7 @@ func (s *Service) DeleteSubscription(ctx context.Context, id int64, adminID int6
 		return Version{}, err
 	}
 	restore := func() error {
-		_, restoreErr := s.store.DB().ExecContext(ctx, `INSERT INTO rule_subscriptions(id,category,action,kind,format,dat_code,name,source_url,refresh_interval_seconds,enabled,content_checksum,rule_count,last_checked_at_ms,last_success_at_ms,last_error,created_at_ms,updated_at_ms,domains_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, item.ID, item.Category, item.Action, item.Kind, item.Format, item.DATCode, item.Name, item.SourceURL, item.RefreshIntervalSeconds, item.Enabled, contentChecksum, item.RuleCount, item.LastCheckedAtMS, item.LastSuccessAtMS, item.LastError, item.CreatedAtMS, item.UpdatedAtMS, domains)
+		_, restoreErr := s.store.DB().ExecContext(ctx, `INSERT INTO rule_subscriptions(id,category,action,kind,format,dat_code,managed_dataset,name,source_url,refresh_interval_seconds,enabled,content_checksum,rule_count,last_checked_at_ms,last_success_at_ms,last_error,created_at_ms,updated_at_ms,domains_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, item.ID, item.Category, item.Action, item.Kind, item.Format, item.DATCode, item.ManagedDataset, item.Name, item.SourceURL, item.RefreshIntervalSeconds, item.Enabled, contentChecksum, item.RuleCount, item.LastCheckedAtMS, item.LastSuccessAtMS, item.LastError, item.CreatedAtMS, item.UpdatedAtMS, domains)
 		if restoreErr == nil && item.Binding != nil {
 			_, restoreErr = s.store.DB().ExecContext(ctx, `INSERT INTO subscription_bindings(id,subscription_id,upstream_group_id,priority,created_at_ms,updated_at_ms) VALUES(?,?,?,?,?,?)`, item.Binding.ID, item.ID, item.Binding.UpstreamGroupID, item.Binding.Priority, item.Binding.createdAtMS, item.Binding.updatedAtMS)
 		}
@@ -440,7 +538,7 @@ func (s *Service) subscription(ctx context.Context, id int64) (Subscription, err
 	var group string
 	var priority int
 	var bindingCreatedAtMS, bindingUpdatedAtMS int64
-	err := s.store.DB().QueryRowContext(ctx, `SELECT s.id,s.category,s.action,s.kind,s.format,s.dat_code,s.name,s.source_url,s.refresh_interval_seconds,s.enabled,s.rule_count,s.last_checked_at_ms,s.last_success_at_ms,s.last_error,s.created_at_ms,s.updated_at_ms,b.id,COALESCE(b.upstream_group_id,''),COALESCE(b.priority,0),COALESCE(b.created_at_ms,0),COALESCE(b.updated_at_ms,0) FROM rule_subscriptions s LEFT JOIN subscription_bindings b ON b.subscription_id=s.id WHERE s.id=?`, id).Scan(&item.ID, &item.Category, &item.Action, &item.Kind, &item.Format, &item.DATCode, &item.Name, &item.SourceURL, &item.RefreshIntervalSeconds, &item.Enabled, &item.RuleCount, &item.LastCheckedAtMS, &item.LastSuccessAtMS, &item.LastError, &item.CreatedAtMS, &item.UpdatedAtMS, &bindingID, &group, &priority, &bindingCreatedAtMS, &bindingUpdatedAtMS)
+	err := s.store.DB().QueryRowContext(ctx, `SELECT s.id,s.category,s.action,s.kind,s.format,s.dat_code,s.managed_dataset,s.name,s.source_url,s.refresh_interval_seconds,s.enabled,s.rule_count,s.last_checked_at_ms,s.last_success_at_ms,s.last_error,s.created_at_ms,s.updated_at_ms,b.id,COALESCE(b.upstream_group_id,''),COALESCE(b.priority,0),COALESCE(b.created_at_ms,0),COALESCE(b.updated_at_ms,0) FROM rule_subscriptions s LEFT JOIN subscription_bindings b ON b.subscription_id=s.id WHERE s.id=?`, id).Scan(&item.ID, &item.Category, &item.Action, &item.Kind, &item.Format, &item.DATCode, &item.ManagedDataset, &item.Name, &item.SourceURL, &item.RefreshIntervalSeconds, &item.Enabled, &item.RuleCount, &item.LastCheckedAtMS, &item.LastSuccessAtMS, &item.LastError, &item.CreatedAtMS, &item.UpdatedAtMS, &bindingID, &group, &priority, &bindingCreatedAtMS, &bindingUpdatedAtMS)
 	if err == nil && bindingID.Valid {
 		item.Binding = &SubscriptionBinding{ID: bindingID.Int64, UpstreamGroupID: group, Priority: priority, createdAtMS: bindingCreatedAtMS, updatedAtMS: bindingUpdatedAtMS}
 	}

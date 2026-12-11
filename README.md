@@ -1,6 +1,11 @@
-# mosdns-controller
+# mosdns-webUI
 
-本项目基于 `mosdns` 的插件系统扩展 DNS 数据面，并提供面向局域网的 DNS 管理 Web UI，用于管理访问规则、上游组和解析策略。
+本项目是 [LuoYe/mosdns-controller](https://github.com/luoye663/mosdns-controller) 的增强分支，基于 `mosdns` 插件系统扩展 DNS 数据面，提供面向局域网的 DNS 管理 Web UI：动态规则、订阅源、上游组、mosdns 可视化配置、GeoIP/GeoSet 数据库更新、Cloudflare/GitHub 优选 IP，以及可选的 AdGuard Home 前置与 DoH/DoT。
+
+> [!NOTE]
+> 本分支新增功能需要从源码构建；上游 Releases / Docker 镜像不包含这些改动。
+> 原版项目：<https://github.com/luoye663/mosdns-controller>。
+> 贡献者：见 [CONTRIBUTORS.md](CONTRIBUTORS.md)。
 
 
 ## 功能概览
@@ -11,8 +16,12 @@
 - controller 不可用时，mosdns 仍使用最近成功持久化的规则快照继续解析。
 - mosdns 配置 schema 由插件参数反射生成，可通过受 token 保护的内部 API 校验并**热重载**（保留 DNS 监听，仅重建插件图）。
 - WebUI 提供 mosdns 全参数可视化编辑器（schema 自动渲染插件参数 + YAML 高级模式）、校验、应用、配置版本历史/回滚。
-- 订阅源支持普通文本域名列表和 V2Ray geosite `.dat`（按分类代码筛选，如 `cn`、`geolocation-!cn`）。
-- 内置优化默认配置：国内优先 DoH 默认上游、国内/国外分流上游组、bootstrap DNS、并发/超时保护与否定缓存。
+- 订阅源支持普通文本/广告过滤列表和 V2Ray geosite `.dat`；DAT 仅用于路由规则，分类从本地已更新数据库读取。
+- 内置优化默认配置：二进制默认监听 5335（预留给 AdGuard Home），`domestic_dns` / `oversea_dns` 分流组、ECS client_subnet、10 MiB 组缓存、bootstrap DNS、并发/超时保护与否定缓存。
+- 可选 AdGuard Home 前置：AdGuard 监听 53、上游 `127.0.0.1:5335`，并可直接提供 DoH/DoT 与 ACME 自动续期（见 [docs/adguard-home.md](docs/adguard-home.md)）。
+- GeoIP/GeoSet 数据库更新：每日自动/手动下载、镜像探测、未变化跳过；V2Ray geosite.dat 仅允许路由规则订阅，访问规则不再接受 DAT。
+- 查询应答详情：`include_answers: true` 时可在查询日志查看 Answer 区 A/AAAA 记录（仅内存保留最近 1024 条）。
+- 客户端地址归一化：IPv4-mapped `::ffff:a.b.c.d` 自动显示为 `a.b.c.d`，历史数据通过 schema v7 迁移清洗。
 - Cloudflare 优选 IP：官方 IP 段抽样 TCP 测速 + 下载带宽测速，可展示/导出，或通过 `ip_set` + `black_hole` 把匹配响应改写为优选 IP。
 - GitHub hosts 优化：DoH 解析 + TCP/TLS 证书校验测速，可导出 hosts，或通过 `black_hole` 按域名改写响应 IP，支持定时刷新与自定义 hosts 数据源。
 - 规则版本历史自动只保留最近 10 条；路由订阅优先级即生成配置中的执行顺序。
@@ -29,8 +38,8 @@
 `mosdns/` 是**随仓库一起分发（vendored）**的定制 mosdns 源码，不再使用 Git submodule。首次克隆后即可直接构建：
 
 ```bash
-git clone https://github.com/luoye663/mosdns-controller.git
-cd mosdns-controller
+git clone https://github.com/jin-ting2520/mosdns-webUI.git
+cd mosdns-webUI
 ```
 
 - mosdns 上游基线：官方 `IrineSistiana/mosdns` 的 `main` 分支 commit `9cfb7ce`（v5.3.4 之后的依赖/Go 版本更新）。
@@ -71,9 +80,24 @@ systemctl disable systemd-resolved
 
 二进制默认让 mosdns 监听 `5335/udp`、`5335/tcp`，预留给前置 AdGuard Home（监听 `53`，上游 `127.0.0.1:5335`）；管理界面占用 `8080/tcp`。如果不用 AdGuard，可把监听端口改回 `53`。请先停止或迁移已有 DNS 服务，并确认端口未被占用。
 
-### 方式一: 脚本安装
+### 方式一（本分支推荐）: 源码构建二进制
 
-适用于使用 systemd 的 Linux `amd64`、`arm64` 主机。安装脚本会自动识别架构，下载并校验 [GitHub Releases](https://github.com/luoye663/mosdns-controller/releases) 中的最新二进制包，然后安装并启动服务：
+本分支未发布独立 Release 包，请从源码构建。需要 Go 1.26+、Node/pnpm 和系统 `openssl`：
+
+```bash
+git clone https://github.com/jin-ting2520/mosdns-webUI.git
+cd mosdns-webUI
+make binary-package
+sudo bash deploy/binary/package/install.sh
+```
+
+安装完成后访问 `http://<部署主机IP>:8080` 初始化管理员。默认 mosdns 监听 `5335`，供前置 AdGuard Home 使用；不用 AdGuard 时可在 WebUI 把监听端口改为 `53`。
+
+### 方式二: 上游 Release 脚本（仅原版）
+
+> 下面命令安装的是上游 LuoYe 原版，不包含本分支新增功能；仅用于对比或升级原版。
+
+适用于使用 systemd 的 Linux `amd64`、`arm64` 主机。安装脚本会自动识别架构，下载并校验 [上游 Releases](https://github.com/luoye663/mosdns-controller/releases) 中的最新二进制包，然后安装并启动服务：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/luoye663/mosdns-controller/main/deploy/binary/install-release.sh | sudo bash
@@ -81,7 +105,9 @@ curl -fsSL https://raw.githubusercontent.com/luoye663/mosdns-controller/main/dep
 
 安装完成后访问 `http://<部署主机IP>:8080` 初始化管理员。需要安装指定版本时，使用 `curl` 下载脚本后通过 `VERSION` 环境变量执行，详见 [二进制部署说明](deploy/binary/README.md)。
 
-### 方式二: Docker运行
+### 方式三: 上游 Docker 发行包（仅原版）
+
+> 上游 Docker 镜像不包含本分支新增功能；要使用本分支请用下方的源码 Docker 构建。
 
 Docker 部署包包含版本匹配的 `docker-compose.yml`、mosdns 配置、controller 配置和镜像版本文件。主机需要 Docker Engine、Docker Compose v2 和 `openssl`：
 
@@ -104,7 +130,7 @@ docker compose up -d
 
 ---
 
-## 方式三: Docker编译部署
+## 方式四: Docker 源码编译部署
 
 ### 1. 配置密钥和上游
 
@@ -124,7 +150,7 @@ chmod 0444 deploy/secrets/mosdns_control_token
 mosdns 配置由 `deploy/mosdns/config.yaml.tmpl` 统一生成。
 1. 执行 `make configs` 会生成 Compose、本地和集成测试配置；
 2. `make binary-package` 会生成包内二进制配置。
-3. 全新安装预置并启用优化后的上游组：`default_dns`（默认，国内 DoH 优先）、`domestic_dns`（阿里/DNSPod DoH + UDP 备用）、`oversea_dns`（Cloudflare/Google DoH 竞速）；首次启动后可通过 WebUI 管理上游组、切换默认组，保存会原子热加载并清空对应缓存，无需重启 mosdns。
+3. 二进制模板默认预置 `domestic_dns`（阿里/DNSPod DoH）与 `oversea_dns`（Google/Quad9/Cloudflare DoH，经本机 SOCKS5，默认组）；首次启动后可通过 WebUI 管理上游组、切换默认组，保存会原子热加载并清空对应缓存，无需重启 mosdns。
 
 
 ### 2. 构建并启动
@@ -164,7 +190,7 @@ docker compose -f deploy/docker-compose.yml down
 
 
 
-## 方式四:手动编译部署
+## 方式五: 手动编译部署
 
 `deploy/binary/` 保存原生 systemd 部署所需的模板：服务文件、配置、安装脚本与说明。
 
@@ -188,7 +214,7 @@ sudo systemctl start mosdns.service mosdns-controller.service
 
 安装脚本创建最小权限服务用户、运行数据目录和共享 token，并将 [mosdns.service](deploy/binary/mosdns.service) 与 [mosdns-controller.service](deploy/binary/mosdns-controller.service) 安装到 `/etc/systemd/system/`。
 
-初始 `default_dns` 上游组使用阿里 DoH（`https://dns.alidns.com/dns-query`），并预置 `domestic_dns`、`oversea_dns` 两个分流用上游组；DNS `53/tcp`、`53/udp` 与 WebUI `8080/tcp` 对外监听，mosdns API `9091` 和 controller ingest `8081` 仅监听 `127.0.0.1`。详细目录结构与升级说明见 [deploy/binary/README.md](deploy/binary/README.md)。
+二进制默认预置 `domestic_dns`（阿里/DNSPod DoH）与 `oversea_dns`（Google/Quad9/Cloudflare DoH，经本机 SOCKS5，默认组）；DNS `5335/tcp`、`5335/udp` 与 WebUI `8080/tcp` 对外监听，mosdns API `9091` 和 controller ingest `8081` 仅监听 `127.0.0.1`。详细目录结构与升级说明见 [deploy/binary/README.md](deploy/binary/README.md)。
 
 首次启动后，访问 `http://<部署主机IP>:8080` 初始化管理员，并使用 `curl -fsS http://127.0.0.1:8080/health/ready`、`dig @127.0.0.1 example.com A` 与 `dig @127.0.0.1 example.com A +tcp` 验证服务。
 
@@ -308,7 +334,8 @@ go -C mosdns test -v ./tests/integration
 - 配置格式为 **mosdns v5**：官方顶层全局配置只有 `log`（level/file/production）、`api`（http）、`include` 和 `plugins` 四类。页面只显示前三类全局配置（字段同时显示中文说明和英文键名），插件参数由规则/上游/DNS 设置页面维护。
 - 原「系统设置」中的 DNS 解析、缓存、否定缓存、地址族策略、并发保护、监听端口和 53 重定向已全部移动到本页；系统设置只保留查询日志/数据库维护。
 - **可视化表单**：根据运行中 mosdns 的 `config_manager/schema` 自动渲染全局配置项；需要完整配置时使用「高级：完整 YAML」模式（会保留全部 `plugins`）。
-- **校验与热重载**：应用前先由 mosdns 构建临时插件图校验，成功后原子写配置文件并热重载；reload 失败会自动回滚配置文件。DNS 监听不中断，旧插件图会在在途查询结束后关闭。`log.file`/`log.level` 会写入 YAML，但日志输出属于启动配置，需要重启 mosdns 才会切换；文件建议使用 `/var/lib/mosdns/mosdns.log`（mosdns 服务有写权限）或留空由 journald 收集。`/var/log` 不在服务可写范围内。\n- **YAML 与运行时数据**：这里的 YAML 是启动/引导配置。规则和上游组由 WebUI 通过动态插件 API 热更新，并持久化到 `/var/lib/mosdns/dynamic-rules.json` 和上游注册表快照；mosdns 重启时从这些快照恢复，因此规则/上游变更<strong>不会</strong>写回 YAML。配置页底部提供「运行时生效状态」卡片，可查看规则快照版本、上游注册表版本和优选 IP black_hole 应用状态。
+- **校验与热重载**：应用前先由 mosdns 构建临时插件图校验，成功后原子写配置文件并热重载；reload 失败会自动回滚配置文件。DNS 监听不中断，旧插件图会在在途查询结束后关闭。`log.file`/`log.level` 会写入 YAML，但日志输出属于启动配置，需要重启 mosdns 才会切换；文件建议使用 `/var/lib/mosdns/mosdns.log`（mosdns 服务有写权限）或留空由 journald 收集。`/var/log` 不在服务可写范围内。
+- **YAML 与运行时数据**：这里的 YAML 是启动/引导配置。规则和上游组由 WebUI 通过动态插件 API 热更新，并持久化到 `/var/lib/mosdns/dynamic-rules.json` 和上游注册表快照；mosdns 重启时从这些快照恢复，因此规则/上游变更<strong>不会</strong>写回 YAML。配置页底部提供「运行时生效状态」卡片，可查看规则快照版本、上游注册表版本和优选 IP black_hole 应用状态。
 - **监听变更需重启**：`udp_server`/`tcp_server`/`http_server`/`quic_server` 或 include 的监听地址变化会返回 409 `SERVER_RESTART_REQUIRED`，需重启 mosdns 进程；页面提供「重启 mosdns」按钮（systemd 安装会配置 polkit 规则允许 controller 用户重启 mosdns.service）。
 - **版本历史**：每次应用保存配置版本（sha256/操作人/时间），支持一键回滚并热重载。controller 首次连接时会自动把运行中的配置登记为基线版本。
 - **权限**：二进制安装在 `/etc/mosdns-manager/mosdns`（目录 `0770 root:mosdns-manager`、配置 `0660`），mosdns 服务需要对配置文件有写权限；Compose 使用 `mosdns-config` 可写卷。
@@ -330,7 +357,8 @@ go -C mosdns test -v ./tests/integration
   - GeoIP 类型：全量（所有国家 + 私有 IP）或轻量（中国大陆 + 私有 IP）；
   - GitHub 代理：无法直连 GitHub 时填写代理前缀；
   - 可自定义 GeoSet/GeoIP 下载地址，默认使用 jsDelivr CDN，避免 GitHub raw 在部分网络下超时。
-- 更新后自动刷新受管理的 GeoSet 路由订阅，并刷新文本域名订阅链接（黑/白名单和路由文本源）。\n- 下载前会探测镜像并比较文件大小：数据库未变化时直接跳过下载（通常几秒完成）；镜像较慢或超时会自动切换备用地址，页面实时显示「检测镜像/下载/保存/刷新订阅」进度。
+- 更新后自动刷新受管理的 GeoSet 路由订阅，并刷新文本域名订阅链接（黑/白名单和路由文本源）。
+- 下载前会探测镜像并比较文件大小：数据库未变化时直接跳过下载（通常几秒完成）；镜像较慢或超时会自动切换备用地址，页面实时显示「检测镜像/下载/保存/刷新订阅」进度。
 - 下载使用 SSRF 防护（仅公网地址、限制 80/443、限制响应大小），文件保存到 controller 数据目录的 `datasets/`。
 
 ### 上游 DNS 管线复用（enable_pipeline）
@@ -341,7 +369,8 @@ go -C mosdns test -v ./tests/integration
 ### 优选 IP（WebUI「网络加速」）
 
 - **Cloudflare**：每次运行自动抓取 Cloudflare 官方 `ips-v4`/`ips-v6` 最新网段并随机抽样，TCP 连接测延迟/丢包，按延迟排序后对候选做固定 IP + SNI 的下载带宽测速，输出低延迟高带宽 IP。应用时使用 `ip_set + black_hole` 按**响应 IP** 匹配，自动覆盖所有解析到 Cloudflare 网段的域名，无需维护域名列表。
-- **GitHub hosts**：通过可配置 DoH 端点解析 GitHub 域名（A/AAAA），可选自定义 hosts 数据源；对每个候选 IP 做 TCP 测速和 **TLS 证书校验**（SNI=域名），每个域名选择最快 IP；应用时按 `qname full:` 精确匹配域名。\n- **black_hole 与 answer 规则**：当前统一使用 `black_hole`（返回 TTL=300 的静态 A/AAAA），一个 hook 同时处理 Cloudflare 响应 IP 和 GitHub 域名，配置简单且能覆盖 Cloudflare 全域。旧 answer 静态规则可配置 TTL/优先级且能在规则页看到，但只能命中明确域名，无法按响应 IP 覆盖所有 Cloudflare 域名；因此 Cloudflare 必须用 black_hole，GitHub 两种都可行，本项目保留 black_hole 统一实现。
+- **GitHub hosts**：通过可配置 DoH 端点解析 GitHub 域名（A/AAAA），可选自定义 hosts 数据源；对每个候选 IP 做 TCP 测速和 **TLS 证书校验**（SNI=域名），每个域名选择最快 IP；应用时按 `qname full:` 精确匹配域名。
+- **black_hole 与 answer 规则**：当前统一使用 `black_hole`（返回 TTL=300 的静态 A/AAAA），一个 hook 同时处理 Cloudflare 响应 IP 和 GitHub 域名，配置简单且能覆盖 Cloudflare 全域。旧 answer 静态规则可配置 TTL/优先级且能在规则页看到，但只能命中明确域名，无法按响应 IP 覆盖所有 Cloudflare 域名；因此 Cloudflare 必须用 black_hole，GitHub 两种都可行，本项目保留 black_hole 统一实现。
 - 结果可查看、导出 CSV/hosts/JSON。点击「应用 black_hole 规则」后，controller 会把优选结果写入 mosdns 配置并热重载：
   - Cloudflare：生成 `ip_pref_cf_set`（`ip_set`，Cloudflare 官方网段）+ `ip_pref_blackhole` 序列，响应 IP 命中 Cloudflare 网段时改写为优选 IP；
   - GitHub：按 `qname full:<域名>` 匹配，命中后改写为对应域名的优选 IP；
@@ -361,7 +390,9 @@ go -C mosdns test -v ./tests/integration
 
 ### 优化默认 mosdns 配置
 
-二进制默认预置两组上游：`domestic_dns`（阿里 + DNSPod DoH）、`oversea_dns`（Google + Quad9 + Cloudflare DoH，经 SOCKS5，默认组）；Compose/local/integration 仍使用 mock/阿里默认组。默认并发保护 2048/512、查询预算 3s、否定缓存 30s、DoH bootstrap `223.5.5.5:53`，并启用动态规则、查询审计、双栈地址族与热重载能力。\n\n- 二进制默认 `include_answers: true`，查询详情可查看 Answer 区 A/AAAA 记录；应答诊断只保留在 controller 内存（最近 1024 条），controller 重启或缓存淘汰后旧查询无法再查看。
+二进制默认预置两组上游：`domestic_dns`（阿里 + DNSPod DoH）、`oversea_dns`（Google + Quad9 + Cloudflare DoH，经 SOCKS5，默认组）；Compose/local/integration 仍使用 mock/阿里默认组。默认并发保护 2048/512、查询预算 3s、否定缓存 30s、DoH bootstrap `223.5.5.5:53`，并启用动态规则、查询审计、双栈地址族与热重载能力。
+
+- 二进制默认 `include_answers: true`，查询详情可查看 Answer 区 A/AAAA 记录；应答诊断只保留在 controller 内存（最近 1024 条），controller 重启或缓存淘汰后旧查询无法再查看。
 
 - 生产 Compose：`deploy/docker-compose.yml`。
 - mosdns 配置模板：`deploy/mosdns/config.yaml.tmpl`（compose/local/integration）与 `deploy/mosdns/config.binary.yaml.tmpl`（二进制生产默认，监听 5335、默认 `oversea_dns`、回答审计开启）；运行配置由 `make configs` 或 Release 部署包生成。
@@ -369,6 +400,16 @@ go -C mosdns test -v ./tests/integration
 - 持久化数据：Compose 命名卷 `mosdns-state`（快照和缓存）与 `controller-state`（SQLite）。
 - 密钥目录：`deploy/secrets/`，只保留 `.gitkeep`，实际 token 被 Git 忽略。
 - 运维、备份恢复、升级与故障诊断分别见 [operations](docs/operations.md)、[recovery](docs/recovery.md)、[upgrade](docs/upgrade.md) 与 [troubleshooting](docs/troubleshooting.md)。
+
+## Contributors
+
+- **LuoYe** ([@luoye663](https://github.com/luoye663))：原项目 `mosdns-controller` 作者，动态规则/上游组/配置中心/查询统计等基础实现。
+- **jinting** ([@jin-ting2520](https://github.com/jin-ting2520))：本分支维护者，负责 AdGuard Home 前置、DoH/DoT 与 ACME、GeoData 更新、优选 IP 页面、配置运行时状态、订阅编辑、客户端地址归一化与生产默认配置等增强。
+- **IrineSistiana** ([@IrineSistiana](https://github.com/IrineSistiana))：`mosdns` 上游作者。
+- **AdguardTeam** ([@AdguardTeam](https://github.com/AdguardTeam))：AdGuard Home 上游项目。
+- **DeepSeek Harness / DSH**：AI 辅助开发与代码审查工具。
+
+完整说明与第三方边界见 [CONTRIBUTORS.md](CONTRIBUTORS.md)。
 
 ## 版本与许可证
 

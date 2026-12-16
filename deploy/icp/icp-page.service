@@ -1,15 +1,13 @@
 [Unit]
-Description=ICP filing static display page
+Description=ICP filing static display page (internal 1080)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/busybox httpd -f -p 80 -h /var/www/icp
+ExecStart=/usr/bin/busybox httpd -f -p 127.0.0.1:1080 -h /var/www/icp
 Restart=always
 RestartSec=3
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

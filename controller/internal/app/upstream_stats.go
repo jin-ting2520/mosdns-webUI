@@ -16,6 +16,7 @@ type upstreamNodeStat struct {
 	Weight           int     `json:"weight"`
 	TimeoutMS        int     `json:"timeout_ms"`
 	EnablePipeline   bool    `json:"enable_pipeline"`
+	EnableHTTP3      bool    `json:"enable_http3"`
 	Status           string  `json:"status"`
 	QueryCount       int64   `json:"query_count"`
 	QueryShare       float64 `json:"query_share"`
@@ -78,7 +79,7 @@ func upstreamHealth(enabled bool, usage queryingest.UpstreamUsage) string {
 	return "idle"
 }
 
-func upstreamNodeStatFromUsage(tag, addr string, priority, weight, timeoutMS int, enablePipeline bool, enabled bool, usage queryingest.UpstreamUsage, total int64) upstreamNodeStat {
+func upstreamNodeStatFromUsage(tag, addr string, priority, weight, timeoutMS int, enablePipeline, enableHTTP3, enabled bool, usage queryingest.UpstreamUsage, total int64) upstreamNodeStat {
 	stat := upstreamNodeStat{
 		Tag:              tag,
 		Addr:             addr,
@@ -86,6 +87,7 @@ func upstreamNodeStatFromUsage(tag, addr string, priority, weight, timeoutMS int
 		Weight:           weight,
 		TimeoutMS:        timeoutMS,
 		EnablePipeline:   enablePipeline,
+		EnableHTTP3:      enableHTTP3,
 		Status:           upstreamHealth(enabled, usage),
 		QueryCount:       usage.QueryCount,
 		AvgLatencyUS:     usage.AvgLatencyUS,
@@ -146,7 +148,7 @@ func (a *App) upstreamStats(w http.ResponseWriter, r *http.Request) {
 			if _, exists := byGroup[groupID]; !exists {
 				groupOrder = append(groupOrder, groupID)
 			}
-			node := upstreamNodeStatFromUsage(usage.UpstreamTag, "", 0, 0, 0, false, true, usage, total)
+			node := upstreamNodeStatFromUsage(usage.UpstreamTag, "", 0, 0, 0, false, false, true, usage, total)
 			byGroup[groupID] = append(byGroup[groupID], node)
 		}
 		sort.Strings(groupOrder)
@@ -180,7 +182,7 @@ func (a *App) upstreamStats(w http.ResponseWriter, r *http.Request) {
 				key := usageKey{group.ID, upstream.Tag}
 				usage := usageByKey[key]
 				consumed[key] = struct{}{}
-				node := upstreamNodeStatFromUsage(upstream.Tag, upstream.Addr, upstream.Priority, upstream.Weight, upstream.TimeoutMS, upstream.EnablePipeline, group.Enabled, usage, total)
+				node := upstreamNodeStatFromUsage(upstream.Tag, upstream.Addr, upstream.Priority, upstream.Weight, upstream.TimeoutMS, upstream.EnablePipeline, upstream.EnableHTTP3, group.Enabled, usage, total)
 				groupStat.Upstreams = append(groupStat.Upstreams, node)
 				groupStat.QueryCount += usage.QueryCount
 			}
@@ -194,7 +196,7 @@ func (a *App) upstreamStats(w http.ResponseWriter, r *http.Request) {
 			if _, ok := consumed[key]; ok {
 				continue
 			}
-			node := upstreamNodeStatFromUsage(usage.UpstreamTag, "", 0, 0, 0, false, true, usage, total)
+			node := upstreamNodeStatFromUsage(usage.UpstreamTag, "", 0, 0, 0, false, false, true, usage, total)
 			node.Status = "removed"
 			response.Unconfigured = append(response.Unconfigured, upstreamRemovedStat{GroupID: usage.GroupID, upstreamNodeStat: node})
 		}

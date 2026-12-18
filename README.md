@@ -367,6 +367,12 @@ go -C mosdns test -v ./tests/integration
 - 每个上游节点新增「管线复用」开关，仅对 `tcp://` 与 `tls://` 上游生效。
 - 开启前会先向该 DNS 发送两个背靠背的查询检测是否支持 RFC 7766 查询管线；检测失败不会开启，并显示具体原因。开启后保存上游组即可热加载。
 
+### 上游 DNS HTTP/3（enable_http3）
+
+- 每个上游节点新增「HTTP/3」开关，仅对 `https://`（DoH）上游生效，对应 mosdns 的 `enable_http3`（DoH3 / QUIC）。
+- 开启前 controller 会使用本组引导 DNS 解析上游域名，并实际发送一次 HTTP/3（UDP 443）DoH 探测；只有收到有效的 DNS 应答才会开启，否则保持关闭并显示失败原因。
+- 探测与 mosdns 运行时行为保持一致：`HTTP/3` 基于 UDP，**不经过 SOCKS5 代理**；如果开启后上游不可达，关闭 SOCKS5 或恢复直连 UDP 443，再重新开启探测。
+
 ### 优选 IP（WebUI「网络加速」）
 
 - **Cloudflare**：每次运行自动抓取 Cloudflare 官方 `ips-v4`/`ips-v6` 最新网段并随机抽样，TCP 连接测延迟/丢包，按延迟排序后对候选做固定 IP + SNI 的下载带宽测速，输出低延迟高带宽 IP。应用时使用 `ip_set + black_hole` 按**响应 IP** 匹配，自动覆盖所有解析到 Cloudflare 网段的域名，无需维护域名列表。

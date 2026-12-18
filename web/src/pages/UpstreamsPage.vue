@@ -5,11 +5,14 @@ import { NAlert, NButton, NCard, NFormItem, NInput, NInputNumber, NModal, NPopco
 import { api, type UpstreamGroup, type UpstreamRegistry } from '@/lib/api'
 import { notify } from '@/lib/notify'
 
+type UpstreamNode = UpstreamGroup['upstreams'][number]
+
 const registry = ref<UpstreamRegistry | null>(null)
 const loading = ref(false)
 const saving = ref('')
 const flushing = ref('')
 const probing = ref('')
+const probingHttp3 = ref<UpstreamNode | null>(null)
 const showCreate = ref(false)
 const draft = ref(newGroup())
 const baselines = ref<Record<string, string>>({})
@@ -19,7 +22,7 @@ const ecsOptions = [{ label: '关闭', value: 'off' }, { label: '客户端网段
 const bootstrapVersionOptions = [{ label: '双栈（推荐）', value: 46 }, { label: '仅 IPv4（A）', value: 4 }, { label: '仅 IPv6（AAAA）', value: 6 }]
 
 function newGroup(): UpstreamGroup {
-  return { id: '', name: '', enabled: true, mode: 'race', concurrent: 1, max_in_flight: null, query_timeout_ms: null, socks5: '', bootstrap: '', bootstrap_version: 46, ecs: { mode: 'off', mask4: 24, mask6: 48 }, cache: { enabled: true, size: 1024 }, upstreams: [{ tag: 'primary', addr: '', priority: 100, weight: 1, timeout_ms: 1000, enable_pipeline: false }] }
+  return { id: '', name: '', enabled: true, mode: 'race', concurrent: 1, max_in_flight: null, query_timeout_ms: null, socks5: '', bootstrap: '', bootstrap_version: 46, ecs: { mode: 'off', mask4: 24, mask6: 48 }, cache: { enabled: true, size: 1024 }, upstreams: [{ tag: 'primary', addr: '', priority: 100, weight: 1, timeout_ms: 1000, enable_pipeline: false, enable_http3: false }] }
 }
 function cloneGroup(group: UpstreamGroup): UpstreamGroup { return { ...group, ecs: { ...group.ecs }, cache: { ...group.cache }, upstreams: group.upstreams.map((item) => ({ ...item })) } }
 function serialized(group: UpstreamGroup) { return JSON.stringify(group) }
@@ -44,7 +47,7 @@ function mergeSavedGroup(value: UpstreamRegistry, id: string) {
   baselines.value[id] = serialized(normalized)
 }
 async function load() { loading.value = true; try { applySnapshot(await api.upstreamGroups()) } catch (e) { notify.error(e instanceof Error ? e.message : '无法读取上游组') } finally { loading.value = false } }
-function addNode(group: UpstreamGroup) { if (group.upstreams.length < 16) group.upstreams.push({ tag: `upstream_${group.upstreams.length + 1}`, addr: '', priority: 100, weight: 1, timeout_ms: 1000, enable_pipeline: false }) }
+function addNode(group: UpstreamGroup) { if (group.upstreams.length < 16) group.upstreams.push({ tag: `upstream_${group.upstreams.length + 1}`, addr: '', priority: 100, weight: 1, timeout_ms: 1000, enable_pipeline: false, enable_http3: false }) }
 function removeNode(group: UpstreamGroup, index: number) { if (group.upstreams.length > 1) group.upstreams.splice(index, 1) }
 function setMaxInFlightOverride(group: UpstreamGroup, enabled: boolean) { group.max_in_flight = enabled ? (registry.value?.protection.default_group_max_in_flight ?? 1) : null }
 function setQueryTimeoutOverride(group: UpstreamGroup, enabled: boolean) { group.query_timeout_ms = enabled ? (registry.value?.protection.default_group_query_timeout_ms ?? 1000) : null }
@@ -71,11 +74,30 @@ async function togglePipeline(node: UpstreamGroup['upstreams'][number]) {
     const result = await api.probeUpstreamPipeline(node.addr.trim())
     if (!result.supported) { notify.error(result.detail || '该上游不支持 enable_pipeline', '不支持查询管线'); return }
     node.enable_pipeline = true
+    node.enable_http3 = false
     notify.success(result.detail || '支持查询管线，已开启 enable_pipeline')
   } catch (error) {
     notify.error(error instanceof Error ? error.message : '检测上游查询管线失败')
   } finally {
     probing.value = ''
+  }
+}
+async function toggleHTTP3(group: UpstreamGroup, node: UpstreamNode) {
+  if (node.enable_http3) { node.enable_http3 = false; return }
+  const addr = node.addr.trim()
+  if (!addr) { notify.error('请先填写上游 DNS 地址，再开启 HTTP/3'); return }
+  if (!addr.toLowerCase().startsWith('https://')) { notify.error('enable_http3 仅支持 https://（DoH）上游', '不支持 HTTP/3'); return }
+  probingHttp3.value = node
+  try {
+    const result = await api.probeUpstreamHTTP3({ addr, bootstrap: group.bootstrap?.trim() ?? '', bootstrap_version: group.bootstrap_version || 46 })
+    if (!result.supported) { notify.error(result.detail || '该上游不支持 enable_http3', '不支持 HTTP/3'); return }
+    node.enable_http3 = true
+    node.enable_pipeline = false
+    notify.success(`${result.detail || '支持 HTTP/3（DoH3）'}${result.rtt_ms ? ` · ${result.rtt_ms} ms` : ''}`, '支持 HTTP/3，已开启')
+  } catch (error) {
+    notify.error(error instanceof Error ? error.message : '检测上游 HTTP/3 支持失败')
+  } finally {
+    if (probingHttp3.value === node) probingHttp3.value = null
   }
 }
 function openCreate() { if (hasDirtyGroup()) { notify.warning('请先保存或刷新现有上游组的修改'); return } draft.value = newGroup(); showCreate.value = true }
@@ -114,8 +136,9 @@ onMounted(load)
           <NFormItem v-if="group.ecs.mode === 'fixed_subnet'" label="固定 IPv4 网段"><NInput v-model:value="group.ecs.preset4" placeholder="203.0.113.0/24" /></NFormItem>
           <NFormItem v-if="group.ecs.mode === 'fixed_subnet'" label="固定 IPv6 网段"><NInput v-model:value="group.ecs.preset6" placeholder="2001:db8::/48" /></NFormItem>
         </div>
-        <p class="field-hint">enable_pipeline 仅支持 tcp://、tls:// 上游；开启前会先发送两个背靠背的 DNS 查询检测该服务器是否支持查询管线，检测失败不会开启。</p><div class="group-node-heading"><h2>上游节点</h2><NButton size="small" secondary :disabled="group.upstreams.length >= 16" @click="addNode(group)"><template #icon><Plus /></template>添加节点</NButton></div>
-        <div class="table-wrap upstream-table-wrap"><table><thead><tr><th>标签</th><th>DNS 地址</th><th>优先级</th><th>权重</th><th>超时（ms）</th><th>管线复用</th><th></th></tr></thead><tbody><tr v-for="(node, index) in group.upstreams" :key="index"><td><NInput v-model:value="node.tag" /></td><td><NInput v-model:value="node.addr" placeholder="8.8.8.8 或 https://.../dns-query" /></td><td><NInputNumber v-model:value="node.priority" :min="1" :max="1000" /></td><td><NInputNumber v-model:value="node.weight" :min="1" :max="100" /></td><td><NInputNumber v-model:value="node.timeout_ms" :min="100" :max="4000" :step="100" /></td><td class="pipeline-cell"><NSwitch size="small" :value="Boolean(node.enable_pipeline)" :loading="probing === node.addr" @update:value="() => togglePipeline(node)" /><small>tcp/tls</small></td><td><NTooltip><template #trigger><NButton type="error" quaternary :disabled="group.upstreams.length === 1" aria-label="移除节点" @click="removeNode(group, index)"><template #icon><Trash2 /></template></NButton></template>移除节点</NTooltip></td></tr></tbody></table></div>
+        <p class="field-hint">enable_pipeline 仅支持 tcp://、tls:// 上游；开启前会先发送两个背靠背的 DNS 查询检测该服务器是否支持查询管线，检测失败不会开启。</p>
+        <p class="field-hint">enable_http3 仅支持 https://（DoH）上游；开启前会用本组引导 DNS 实际发送一次 HTTP/3 探测，检测失败不会开启。HTTP/3 基于 UDP，不经过 SOCKS5 代理。</p><div class="group-node-heading"><h2>上游节点</h2><NButton size="small" secondary :disabled="group.upstreams.length >= 16" @click="addNode(group)"><template #icon><Plus /></template>添加节点</NButton></div>
+        <div class="table-wrap upstream-table-wrap"><table><thead><tr><th>标签</th><th>DNS 地址</th><th>优先级</th><th>权重</th><th>超时（ms）</th><th>管线复用</th><th>HTTP/3</th><th></th></tr></thead><tbody><tr v-for="(node, index) in group.upstreams" :key="index"><td><NInput v-model:value="node.tag" /></td><td><NInput v-model:value="node.addr" placeholder="8.8.8.8 或 https://.../dns-query" /></td><td><NInputNumber v-model:value="node.priority" :min="1" :max="1000" /></td><td><NInputNumber v-model:value="node.weight" :min="1" :max="100" /></td><td><NInputNumber v-model:value="node.timeout_ms" :min="100" :max="4000" :step="100" /></td><td class="pipeline-cell"><NSwitch size="small" :value="Boolean(node.enable_pipeline)" :loading="probing === node.addr" @update:value="() => togglePipeline(node)" /><small>tcp/tls</small></td><td class="pipeline-cell"><NSwitch size="small" :value="Boolean(node.enable_http3)" :loading="probingHttp3 === node" @update:value="() => toggleHTTP3(group, node)" /><small>https</small></td><td><NTooltip><template #trigger><NButton type="error" quaternary :disabled="group.upstreams.length === 1" aria-label="移除节点" @click="removeNode(group, index)"><template #icon><Trash2 /></template></NButton></template>移除节点</NTooltip></td></tr></tbody></table></div>
         <div class="group-save-action"><NButton type="primary" :disabled="!isDirty(group)" :loading="saving === group.id" @click="save(group)"><template #icon><Save /></template>保存并热加载</NButton></div>
       </NCard>
       </div>
@@ -139,8 +162,8 @@ onMounted(load)
         <NFormItem v-if="draft.ecs.mode === 'fixed_subnet'" label="固定 IPv4 网段"><NInput v-model:value="draft.ecs.preset4" placeholder="203.0.113.0/24" /></NFormItem>
         <NFormItem v-if="draft.ecs.mode === 'fixed_subnet'" label="固定 IPv6 网段"><NInput v-model:value="draft.ecs.preset6" placeholder="2001:db8::/48" /></NFormItem>
       </div>
-      <p class="field-hint">enable_pipeline 仅支持 tcp://、tls:// 上游，开启前会做查询管线检测。</p><div class="group-node-heading"><h2>初始节点</h2><NButton size="small" secondary :disabled="draft.upstreams.length >= 16" @click="addNode(draft)"><template #icon><Plus /></template>添加节点</NButton></div>
-      <div class="table-wrap upstream-table-wrap"><table><thead><tr><th>标签</th><th>DNS 地址</th><th>优先级</th><th>权重</th><th>超时（ms）</th><th>管线复用</th><th></th></tr></thead><tbody><tr v-for="(node, index) in draft.upstreams" :key="index"><td><NInput v-model:value="node.tag" /></td><td><NInput v-model:value="node.addr" placeholder="8.8.8.8 或 https://.../dns-query" /></td><td><NInputNumber v-model:value="node.priority" :min="1" :max="1000" /></td><td><NInputNumber v-model:value="node.weight" :min="1" :max="100" /></td><td><NInputNumber v-model:value="node.timeout_ms" :min="100" :max="4000" :step="100" /></td><td class="pipeline-cell"><NSwitch size="small" :value="Boolean(node.enable_pipeline)" :loading="probing === node.addr" @update:value="() => togglePipeline(node)" /><small>tcp/tls</small></td><td><NTooltip><template #trigger><NButton type="error" quaternary :disabled="draft.upstreams.length === 1" aria-label="移除节点" @click="removeNode(draft, index)"><template #icon><Trash2 /></template></NButton></template>移除节点</NTooltip></td></tr></tbody></table></div>
+      <p class="field-hint">enable_pipeline 仅支持 tcp://、tls:// 上游，开启前会做查询管线检测；enable_http3 仅支持 https://（DoH）上游，开启前会做 HTTP/3 探测且不经过 SOCKS5 代理。</p><div class="group-node-heading"><h2>初始节点</h2><NButton size="small" secondary :disabled="draft.upstreams.length >= 16" @click="addNode(draft)"><template #icon><Plus /></template>添加节点</NButton></div>
+      <div class="table-wrap upstream-table-wrap"><table><thead><tr><th>标签</th><th>DNS 地址</th><th>优先级</th><th>权重</th><th>超时（ms）</th><th>管线复用</th><th>HTTP/3</th><th></th></tr></thead><tbody><tr v-for="(node, index) in draft.upstreams" :key="index"><td><NInput v-model:value="node.tag" /></td><td><NInput v-model:value="node.addr" placeholder="8.8.8.8 或 https://.../dns-query" /></td><td><NInputNumber v-model:value="node.priority" :min="1" :max="1000" /></td><td><NInputNumber v-model:value="node.weight" :min="1" :max="100" /></td><td><NInputNumber v-model:value="node.timeout_ms" :min="100" :max="4000" :step="100" /></td><td class="pipeline-cell"><NSwitch size="small" :value="Boolean(node.enable_pipeline)" :loading="probing === node.addr" @update:value="() => togglePipeline(node)" /><small>tcp/tls</small></td><td class="pipeline-cell"><NSwitch size="small" :value="Boolean(node.enable_http3)" :loading="probingHttp3 === node" @update:value="() => toggleHTTP3(draft, node)" /><small>https</small></td><td><NTooltip><template #trigger><NButton type="error" quaternary :disabled="draft.upstreams.length === 1" aria-label="移除节点" @click="removeNode(draft, index)"><template #icon><Trash2 /></template></NButton></template>移除节点</NTooltip></td></tr></tbody></table></div>
       <div class="modal-actions"><NButton @click="showCreate = false">取消</NButton><NButton type="primary" :loading="saving === 'create'" @click="create">创建并热加载</NButton></div>
     </NModal>
   </section>

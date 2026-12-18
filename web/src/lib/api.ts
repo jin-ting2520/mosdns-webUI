@@ -10,7 +10,7 @@ export interface QueryEvent { id: number; event_id: string; timestamp_unix_ms: n
 export interface AnswerDiagnostics { answer_ips: string[]; answer_records: string[] }
 export type QueryParams = Record<string, string | number | boolean | undefined>
 export interface Device { id: number; ip: string; mac: string; hostname: string; display_name: string; note: string; source: string; first_seen_at_ms: number; last_seen_at_ms: number; query_count_24h: number }
-export interface Upstream { tag: string; addr: string; priority: number; weight: number; timeout_ms: number; enable_pipeline?: boolean }
+export interface Upstream { tag: string; addr: string; priority: number; weight: number; timeout_ms: number; enable_pipeline?: boolean; enable_http3?: boolean }
 export interface UpstreamProtection { global_max_in_flight: number; default_group_max_in_flight: number; default_group_query_timeout_ms: number; overload_action: 'servfail' | 'refused' | 'drop' }
 export interface RuntimeConcurrency { in_flight: number; limit: number }
 export interface UpstreamGroupRuntime extends RuntimeConcurrency { id: string; name: string; enabled: boolean }
@@ -23,6 +23,7 @@ export interface UpstreamNodeStat {
   weight: number
   timeout_ms: number
   enable_pipeline: boolean
+  enable_http3?: boolean
   status: UpstreamHealthStatus
   query_count: number
   query_share: number
@@ -180,6 +181,7 @@ export const api = {
   reconcile: () => request<{ state: string }>('/rule-versions/reconcile', { method: 'POST', body: '{}' }),
   restartMosdns: () => request<{ restarted: boolean; unit: string }>('/system/restart-mosdns', { method: 'POST', body: '{}' }),
   probeUpstreamPipeline: (addr: string) => request<{ supported: boolean; protocol: string; detail: string; rtt_ms?: number }>('/upstreams/probe-pipeline', { method: 'POST', body: JSON.stringify({ addr }) }),
+  probeUpstreamHTTP3: (input: { addr: string; bootstrap?: string; bootstrap_version?: number }) => request<{ supported: boolean; protocol: string; detail: string; rtt_ms?: number }>('/upstreams/probe-http3', { method: 'POST', body: JSON.stringify(input) }),
   geodataStatus: () => request<GeodataStatus>('/geodata/status'),
   updateGeodataSettings: (settings: GeodataSettings) => request<GeodataSettings>('/geodata/settings', { method: 'PUT', body: JSON.stringify(settings) }),
   startGeodataUpdate: () => request<{ started: boolean }>('/geodata/update', { method: 'POST', body: '{}' }),

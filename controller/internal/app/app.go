@@ -138,6 +138,7 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Get("/system/status", a.systemStatus)
 			protected.Post("/system/cache/flush", a.requireCSRF(a.flushCaches))
 			protected.Post("/upstreams/probe-pipeline", a.requireCSRF(a.probeUpstreamPipeline))
+			protected.Post("/upstreams/probe-http3", a.requireCSRF(a.probeUpstreamHTTP3))
 			protected.Get("/geodata/status", a.geodataStatus)
 			protected.Put("/geodata/settings", a.requireCSRF(a.updateGeodataSettings))
 			protected.Post("/geodata/update", a.requireCSRF(a.updateGeodata))
@@ -835,6 +836,19 @@ func (a *App) probeUpstreamPipeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result := upstreamprobe.Probe(r.Context(), input.Addr)
+	writeData(w, r, http.StatusOK, result)
+}
+
+func (a *App) probeUpstreamHTTP3(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Addr             string `json:"addr"`
+		Bootstrap        string `json:"bootstrap"`
+		BootstrapVersion int    `json:"bootstrap_version"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	result := upstreamprobe.ProbeHTTP3(r.Context(), input.Addr, input.Bootstrap, input.BootstrapVersion)
 	writeData(w, r, http.StatusOK, result)
 }
 

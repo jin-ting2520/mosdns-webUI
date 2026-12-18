@@ -33,6 +33,25 @@ func TestCanonicalRuntimeConfigRejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestCanonicalRuntimeConfigEnableHTTP3(t *testing.T) {
+	config, err := CanonicalRuntimeConfig(RuntimeConfig{Concurrent: 1, Upstreams: []Upstream{{Tag: "doh3", Addr: "https://dns.example/dns-query", EnableHTTP3: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !config.Upstreams[0].EnableHTTP3 {
+		t.Fatalf("enable_http3 was not preserved: %+v", config.Upstreams[0])
+	}
+	if forwarded := forwardUpstreams(config.Upstreams); len(forwarded) != 1 || !forwarded[0].EnableHTTP3 {
+		t.Fatalf("forward upstreams did not enable HTTP/3: %+v", forwarded)
+	}
+	for _, addr := range []string{"tcp://1.1.1.1:53", "tls://dns.example:853", "udp://1.1.1.1:53", "quic://dns.example:853"} {
+		_, err := CanonicalRuntimeConfig(RuntimeConfig{Concurrent: 1, Upstreams: []Upstream{{Tag: "bad", Addr: addr, EnableHTTP3: true}}})
+		if err == nil {
+			t.Fatalf("enable_http3 accepted for non-https address %q", addr)
+		}
+	}
+}
+
 func TestCanonicalRuntimeConfigBootstrap(t *testing.T) {
 	base := RuntimeConfig{Concurrent: 1, Upstreams: []Upstream{{Tag: "one", Addr: "tls://resolver.example"}}}
 	for _, tc := range []struct {

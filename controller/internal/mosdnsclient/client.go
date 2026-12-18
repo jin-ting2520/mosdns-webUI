@@ -109,6 +109,7 @@ type Upstream struct {
 	Weight         int    `json:"weight"`
 	TimeoutMS      int    `json:"timeout_ms"`
 	EnablePipeline bool   `json:"enable_pipeline,omitempty"`
+	EnableHTTP3    bool   `json:"enable_http3,omitempty"`
 }
 type AddressFamilySnapshot struct {
 	Version                uint64 `json:"version"`

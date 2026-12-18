@@ -287,7 +287,7 @@ onBeforeUnmount(() => {
                   <td>
                     <div class="upstream-name mono">{{ node.tag }}</div>
                     <div class="upstream-addr mono">{{ node.addr || '—' }}</div>
-                    <div class="upstream-config">优先级 {{ node.priority }} · 权重 {{ node.weight }} · 超时 {{ node.timeout_ms }} ms<template v-if="node.enable_pipeline"> · 管线复用</template></div>
+                    <div class="upstream-config">优先级 {{ node.priority }} · 权重 {{ node.weight }} · 超时 {{ node.timeout_ms }} ms<template v-if="node.enable_pipeline"> · 管线复用</template><template v-if="node.enable_http3"> · HTTP/3</template></div>
                   </td>
                   <td>{{ number(node.query_count) }}</td>
                   <td>

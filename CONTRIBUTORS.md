@@ -1,22 +1,20 @@
 # Contributors
 
-`mosdns-webUI` 是 [LuoYe/mosdns-controller](https://github.com/luoye663/mosdns-controller) 的增强分支。
+`mosdns-webui` 是基于 [LuoYe](https://github.com/luoye663) 原项目持续增强的 DNS Web 管理平台。
 感谢原项目、上游依赖以及所有提交问题、建议和代码的贡献者。
 
 ## 项目维护
 
 | 角色 | 贡献者 | 说明 |
 |---|---|---|
-| 原项目作者 | [@luoye663](https://github.com/luoye663) | `mosdns-controller` 基础架构：动态规则、上游组、配置中心、查询审计/统计、部署与测试体系。 |
-| 本分支维护者 | [@jin-ting2520](https://github.com/jin-ting2520) | 本分支的生产增强与维护：AdGuard Home 前置、DoH/DoT、ACME、GeoIP/GeoSet 更新、优选 IP、订阅编辑、运行时状态、客户端 IP 归一化、生产默认配置。 |
+| 原项目作者 | [@luoye663](https://github.com/luoye663) | 原项目基础架构：动态规则、上游组、配置中心、查询审计/统计、部署与测试体系。 |
+| 本分支维护者 | [@jin-ting2520](https://github.com/jin-ting2520) | 本分支的生产增强与维护：GeoIP/GeoSet 更新、优选 IP、订阅编辑、运行时状态、查询流、上游状态、HTTP/3 探测、客户端 IP 归一化、生产默认配置。 |
 
 ## 上游项目
 
 | 项目 | 作者/组织 | 用途 |
 |---|---|---|
 | [mosdns](https://github.com/IrineSistiana/mosdns) | [@IrineSistiana](https://github.com/IrineSistiana) | DNS 数据面与插件框架；本仓库 `mosdns/` 为基于官方 `9cfb7ce` 的定制 vendored 源码。 |
-| [AdGuard Home](https://github.com/AdguardTeam/AdGuardHome) | [@AdguardTeam](https://github.com/AdguardTeam) | 可选的 53 端口 DNS/DoH/DoT 前置。 |
-| [acme.sh](https://github.com/acmesh-official/acme.sh) | [@acmesh-official](https://github.com/acmesh-official) | ACME 证书签发与自动续期。 |
 | [Naive UI](https://www.naiveui.com/) / [Vue 3](https://vuejs.org/) / [Vite](https://vitejs.dev/) | 各自社区 | WebUI。 |
 | [ECharts](https://echarts.apache.org/) | Apache | 概览图表。 |
 

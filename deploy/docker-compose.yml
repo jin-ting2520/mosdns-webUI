@@ -18,7 +18,11 @@ services:
       - ./mosdns/config.yaml:/seed/config.yaml:ro
 
   mosdns:
-    image: luoye663/mosdns-manager:${MOSDNS_VERSION:-latest}
+    image: mosdns-webui:${MOSDNS_VERSION:-latest}
+    build:
+      context: ../mosdns
+      args:
+        MOSDNS_BASE: ${MOSDNS_BASE:-9cfb7ce}
     command: ["start", "-c", "/etc/mosdns/config.yaml"]
     restart: unless-stopped
     init: true
@@ -53,7 +57,12 @@ services:
 #      start_period: 10s
 
   controller:
-    image: luoye663/mosdns-controller:${MOSDNS_VERSION:-latest}
+    image: mosdns-webui-controller:${MOSDNS_VERSION:-latest}
+    build:
+      context: ..
+      dockerfile: controller/Dockerfile
+      args:
+        MOSDNS_BASE: ${MOSDNS_BASE:-9cfb7ce}
     command: ["serve", "-config", "/etc/mosdns-controller/config.yaml"]
     restart: unless-stopped
     init: true

@@ -471,3 +471,47 @@ func TestNormalizeClientIP(t *testing.T) {
 		}
 	}
 }
+
+func TestUpstreamUsageAggregatesForwardedQueries(t *testing.T) {
+	s := testService(t)
+	now := time.Now().UnixMilli()
+	mk := func(id, group, tag string, ts, latency int64, rcode int, cacheHit bool) Event {
+		e := validEvent(id)
+		e.TimestampMS = ts
+		e.UpstreamGroup = group
+		e.UpstreamTag = tag
+		e.LatencyUS = latency
+		e.RCode = rcode
+		e.CacheHit = cacheHit
+		return e
+	}
+	events := []Event{
+		mk("ali-ok", "domestic_dns", "ali_doh", now-120_000, 10_000, 0, false),
+		mk("ali-err", "domestic_dns", "ali_doh", now-60_000, 30_000, 2, false),
+		mk("ali-cache", "domestic_dns", "ali_doh", now-30_000, 5_000, 0, true),
+		mk("dnspod-old", "domestic_dns", "dnspod_doh", now-2*3600*1000, 20_000, 0, false),
+		mk("outside-window", "domestic_dns", "ali_doh", now-25*3600*1000, 10_000, 0, false),
+	}
+	if _, err := s.persist(context.Background(), events); err != nil {
+		t.Fatal(err)
+	}
+	usage, total, err := s.UpstreamUsage(context.Background(), 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 3 || len(usage) != 2 {
+		t.Fatalf("total=%d usage=%+v", total, usage)
+	}
+	byTag := map[string]UpstreamUsage{}
+	for _, item := range usage {
+		byTag[item.UpstreamTag] = item
+	}
+	ali := byTag["ali_doh"]
+	if ali.QueryCount != 2 || ali.ErrorCount != 1 || ali.RecentQueryCount != 2 || ali.RecentErrorCount != 1 || ali.AvgLatencyUS != 20_000 || ali.MaxLatencyUS != 30_000 || ali.LastErrorAtMS == 0 || ali.LastSuccessAtMS == 0 || ali.LastSeenAtMS != now-60_000 {
+		t.Fatalf("ali usage=%+v", ali)
+	}
+	dnspod := byTag["dnspod_doh"]
+	if dnspod.QueryCount != 1 || dnspod.ErrorCount != 0 || dnspod.RecentQueryCount != 0 {
+		t.Fatalf("dnspod usage=%+v", dnspod)
+	}
+}

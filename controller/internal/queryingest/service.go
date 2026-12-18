@@ -89,6 +89,23 @@ type Query struct {
 	QNameMatch, RouteSource, UpstreamGroup, UpstreamTag, Protocol string
 	ResultClass                                                   string
 }
+
+// UpstreamUsage is the query-audit traffic summary of one upstream node
+// (group + upstream tag) within a time window.
+type UpstreamUsage struct {
+	GroupID          string
+	UpstreamTag      string
+	QueryCount       int64
+	ErrorCount       int64
+	RecentQueryCount int64
+	RecentErrorCount int64
+	AvgLatencyUS     float64
+	MaxLatencyUS     int64
+	LastSeenAtMS     int64
+	LastSuccessAtMS  int64
+	LastErrorAtMS    int64
+}
+
 type Page struct {
 	Items      []StoredEvent `json:"items"`
 	NextCursor string        `json:"next_cursor,omitempty"`
@@ -779,6 +796,50 @@ func (s *Service) Summary(ctx context.Context) (map[string]any, error) {
 		average = latencySum / count
 	}
 	return map[string]any{"query_count": count, "last_hour_query_count": lastHourCount, "recent_qps": float64(recentQueries) / 60, "average_latency_us": average, "p95_latency_us": p95, "p95_sample_count": samples, "max_latency_us": latencyMax, "error_count": errors, "processing_error_count": errors, "success_count": success, "negative_answer_count": negative, "policy_block_count": blocked, "cache_hit_count": cacheHits}, nil
+}
+
+// UpstreamUsage aggregates actual forwarded queries (cache hits excluded) by
+// upstream group and upstream tag. Recent* fields cover the last hour and are
+// used by the overview page to derive an upstream health indicator.
+func (s *Service) UpstreamUsage(ctx context.Context, window time.Duration) ([]UpstreamUsage, int64, error) {
+	if window <= 0 {
+		window = 24 * time.Hour
+	}
+	now := time.Now()
+	from := now.Add(-window).UnixMilli()
+	recentFrom := now.Add(-time.Hour).UnixMilli()
+	if window < time.Hour {
+		recentFrom = from
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT COALESCE(upstream_group,''),upstream_tag,
+		COUNT(*),
+		COALESCE(SUM(CASE WHEN result_class='processing_error' THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN timestamp_unix_ms>=? THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN timestamp_unix_ms>=? AND result_class='processing_error' THEN 1 ELSE 0 END),0),
+		COALESCE(AVG(latency_us),0),
+		COALESCE(MAX(latency_us),0),
+		COALESCE(MAX(timestamp_unix_ms),0),
+		COALESCE(MAX(CASE WHEN result_class<>'processing_error' THEN timestamp_unix_ms ELSE 0 END),0),
+		COALESCE(MAX(CASE WHEN result_class='processing_error' THEN timestamp_unix_ms ELSE 0 END),0)
+		FROM dns_queries
+		WHERE timestamp_unix_ms>=? AND cache_hit=0 AND upstream_tag<>''
+		GROUP BY upstream_group,upstream_tag
+		ORDER BY upstream_group,upstream_tag`, recentFrom, recentFrom, from)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	items := make([]UpstreamUsage, 0)
+	var total int64
+	for rows.Next() {
+		var item UpstreamUsage
+		if err := rows.Scan(&item.GroupID, &item.UpstreamTag, &item.QueryCount, &item.ErrorCount, &item.RecentQueryCount, &item.RecentErrorCount, &item.AvgLatencyUS, &item.MaxLatencyUS, &item.LastSeenAtMS, &item.LastSuccessAtMS, &item.LastErrorAtMS); err != nil {
+			return nil, 0, err
+		}
+		items = append(items, item)
+		total += item.QueryCount
+	}
+	return items, total, rows.Err()
 }
 
 func (s *Service) latencyPercentile(ctx context.Context, from int64, percentile float64) (int64, int64, error) {

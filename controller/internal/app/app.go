@@ -132,6 +132,7 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Get("/stats/upstream-groups", a.statistics("upstream_groups"))
 			protected.Get("/stats/latency", a.latency)
 			protected.Get("/stats/upstream-runtime", a.upstreamRuntimeStatus)
+			protected.Get("/stats/upstreams", a.upstreamStats)
 			protected.Get("/devices", a.devices)
 			protected.Patch("/devices/{id}", a.requireCSRF(a.updateDevice))
 			protected.Get("/system/status", a.systemStatus)

@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { NButton, NSpin } from 'naive-ui'
-import { api, type DashboardSummary, type LatencyPoint, type SystemStatus } from '@/lib/api'
+import { api, type DashboardSummary, type LatencyPoint, type SystemStatus, type UpstreamGroupStat, type UpstreamNodeStat, type UpstreamStats } from '@/lib/api'
 import { formatLatencyMs } from '@/lib/format'
 import { notify } from '@/lib/notify'
 
@@ -16,6 +16,7 @@ const clients = ref<StatItem[]>([])
 const upstreamGroups = ref<StatItem[]>([])
 const latency = ref<LatencyPoint[]>([])
 const status = ref<SystemStatus | null>(null)
+const upstreamStats = ref<UpstreamStats | null>(null)
 const trendElement = ref<HTMLElement | null>(null)
 const distributionElement = ref<HTMLElement | null>(null)
 let trendChart: echarts.ECharts | undefined
@@ -32,11 +33,55 @@ const latencySpark = computed(() => sparkPath(latency.value.map((item) => item.a
 const errorRate = computed(() => percent(summary.value.processing_error_count))
 const webuiReady = computed(() => Boolean(status.value))
 const mosdnsReady = computed(() => status.value?.mosdns?.state === 'ready')
+type UpstreamDisplayNode = UpstreamNodeStat & { group_id?: string }
+type UpstreamDisplayGroup = Omit<UpstreamGroupStat, 'upstreams'> & { upstreams: UpstreamDisplayNode[]; removed?: boolean }
+const upstreamDisplayGroups = computed<UpstreamDisplayGroup[]>(() => {
+  const groups: UpstreamDisplayGroup[] = (upstreamStats.value?.groups ?? []).map((group) => ({ ...group }))
+  const removed = upstreamStats.value?.unconfigured ?? []
+  if (removed.length) {
+    groups.push({
+      id: '__removed__',
+      name: '历史 / 已移除配置的上游',
+      enabled: false,
+      mode: '',
+      configured: false,
+      in_flight: 0,
+      limit: 0,
+      query_count: removed.reduce((sum, node) => sum + node.query_count, 0),
+      query_share: removed.reduce((sum, node) => sum + node.query_share, 0),
+      upstreams: removed.map((node) => ({ ...node })),
+      removed: true,
+    })
+  }
+  return groups
+})
+const upstreamNodeCount = computed(() => upstreamDisplayGroups.value.reduce((sum, group) => sum + group.upstreams.length, 0))
 
 function percent(value: number, total = summary.value.query_count) { return total ? `${((value / total) * 100).toFixed(2)}%` : '0.00%' }
 function number(value: number) { return value.toLocaleString() }
 function memory(bytes?: number) { return bytes && bytes > 0 ? `${(bytes / 1024 / 1024).toFixed(1)} MiB` : '-' }
 function chartLabel(timestamp: number) { return new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }
+function upstreamModeLabel(mode: string) { return ({ race: '竞速', weighted: '加权', failover: '主备' } as Record<string, string>)[mode] ?? mode }
+function upstreamStatusLabel(node: UpstreamNodeStat) {
+  switch (node.status) {
+    case 'healthy': return '正常'
+    case 'unhealthy': return '异常'
+    case 'disabled': return '已禁用'
+    case 'removed': return '已移除'
+    case 'idle': return node.query_count > 0 ? '空闲' : '无流量'
+    default: return '未知'
+  }
+}
+function percentShare(value: number) { return `${(Math.max(0, value) * 100).toFixed(1)}%` }
+function shareWidth(value: number) { return `${Math.max(0, Math.min(100, value * 100)).toFixed(1)}%` }
+function upstreamLastSeen(timestamp: number) {
+  if (!timestamp) return '-'
+  const delta = Math.max(0, Date.now() - timestamp)
+  if (delta < 60_000) return '刚刚'
+  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)} 分钟前`
+  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)} 小时前`
+  return new Date(timestamp).toLocaleString()
+}
 function renderCharts() {
   if (!trendElement.value || !distributionElement.value) return
   trendChart ??= echarts.init(trendElement.value)
@@ -81,7 +126,7 @@ function sparkPath(values: number[]) {
 
 async function load() {
   try {
-    const [nextSummary, nextDomains, nextBlocked, nextClients, nextUpstreamGroups, nextLatency, nextStatus] = await Promise.all([
+    const [nextSummary, nextDomains, nextBlocked, nextClients, nextUpstreamGroups, nextLatency, nextStatus, nextUpstreamStats] = await Promise.all([
       api.summary(),
       api.statistic('domains'),
       api.statistic('blocked_domains'),
@@ -89,6 +134,7 @@ async function load() {
       api.statistic('upstream_groups'),
       api.latency(),
       api.systemStatus(),
+      api.upstreamStats().catch(() => null),
     ])
     summary.value = nextSummary
     domains.value = (nextDomains.items ?? []).slice(0, 10)
@@ -97,6 +143,7 @@ async function load() {
     upstreamGroups.value = nextUpstreamGroups.items ?? []
     latency.value = nextLatency.items ?? []
     status.value = nextStatus
+    upstreamStats.value = nextUpstreamStats
     await nextTick()
     renderCharts()
   } catch (error) {
@@ -190,6 +237,84 @@ onBeforeUnmount(() => {
           <div ref="distributionElement" class="overview-chart-canvas" />
         </section>
       </div>
+
+      <section class="overview-upstreams">
+        <header class="overview-upstreams-head">
+          <div>
+            <h2>上游 DNS 状态</h2>
+            <p>最近 {{ upstreamStats?.window_hours ?? 24 }} 小时实际转发 {{ number(upstreamStats?.total_forwarded ?? 0) }} 次（不含缓存命中）· 每 30 秒更新</p>
+          </div>
+          <span class="overview-count-badge blue">{{ upstreamNodeCount }} 个节点</span>
+        </header>
+        <p class="overview-upstream-legend">
+          健康状态按最近 1 小时实际转发结果判断：错误率 ≥ 50% 或全部失败为「异常」；无近期查询为「空闲」，24 小时无查询为「无流量」；上游组未启用为「已禁用」。错误仅统计处理错误（如 SERVFAIL/REFUSED），负向应答不计为错误；平均延时为单次查询耗时。
+        </p>
+        <NAlert v-if="upstreamStats?.registry_error" type="warning" :show-icon="false" class="form-alert">
+          上游注册表暂时不可用，以下仅按最近查询日志统计展示。
+        </NAlert>
+        <p v-if="!upstreamDisplayGroups.length" class="empty-cell">暂无上游 DNS 统计数据</p>
+        <div v-for="group in upstreamDisplayGroups" :key="group.id" class="upstream-group-card" :class="{ 'upstream-group-disabled': !group.enabled }">
+          <header class="upstream-group-head">
+            <div class="upstream-group-title">
+              <strong>{{ group.name }}</strong>
+              <span class="mono">{{ group.id }}</span>
+              <span v-if="group.mode" class="upstream-group-meta">
+                {{ upstreamModeLabel(group.mode) }}
+                <template v-if="group.limit"> · 在途 {{ group.in_flight }} / {{ group.limit }}</template>
+                <template v-else> · 在途 {{ group.in_flight }}</template>
+              </span>
+              <span v-if="group.removed" class="upstream-group-meta">配置中已不存在</span>
+              <span v-else-if="!group.configured" class="upstream-group-meta">仅日志统计</span>
+              <span v-else-if="!group.enabled" class="overview-badge red">已禁用</span>
+            </div>
+            <div class="upstream-group-total">
+              <span>{{ number(group.query_count) }} 次</span>
+              <span class="overview-badge blue">占比 {{ percentShare(group.query_share) }}</span>
+            </div>
+          </header>
+          <div class="table-wrap">
+            <table class="upstream-table">
+              <thead>
+                <tr><th>健康状态</th><th>上游 DNS</th><th>查询数</th><th>查询占比</th><th>平均延时</th><th>错误 / 错误率</th><th>最近成功</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="node in group.upstreams" :key="node.tag">
+                  <td>
+                    <span class="upstream-status" :class="`upstream-status-${node.status}`">
+                      <i class="health-dot" :class="node.status === 'healthy' ? 'healthy' : node.status === 'unhealthy' ? 'unhealthy' : ''" />{{ upstreamStatusLabel(node) }}
+                    </span>
+                  </td>
+                  <td>
+                    <div class="upstream-name mono">{{ node.tag }}</div>
+                    <div class="upstream-addr mono">{{ node.addr || '—' }}</div>
+                    <div class="upstream-config">优先级 {{ node.priority }} · 权重 {{ node.weight }} · 超时 {{ node.timeout_ms }} ms<template v-if="node.enable_pipeline"> · 管线复用</template></div>
+                  </td>
+                  <td>{{ number(node.query_count) }}</td>
+                  <td>
+                    <div class="upstream-share">
+                      <span class="overview-bar"><i :style="{ width: shareWidth(node.query_share) }" /></span>
+                      <span>{{ percentShare(node.query_share) }}</span>
+                    </div>
+                  </td>
+                  <td>
+                    {{ node.query_count ? formatLatencyMs(node.avg_latency_us) : '-' }}
+                    <small v-if="node.query_count" class="upstream-sub">峰值 {{ formatLatencyMs(node.max_latency_us) }}</small>
+                  </td>
+                  <td>
+                    <span :class="{ 'upstream-error-text': node.error_count > 0 }">{{ number(node.error_count) }}</span>
+                    <small class="upstream-sub">{{ node.query_count ? percentShare(node.error_rate) : '-' }}</small>
+                  </td>
+                  <td>
+                    <span :title="node.error_count ? `最近错误：${upstreamLastSeen(node.last_error_at_ms)}` : '无错误记录'">{{ upstreamLastSeen(node.last_success_at_ms) }}</span>
+                    <small v-if="node.last_seen_at_ms" class="upstream-sub">最近请求 {{ upstreamLastSeen(node.last_seen_at_ms) }}</small>
+                    <small v-if="node.error_count" class="upstream-sub">最近错误 {{ upstreamLastSeen(node.last_error_at_ms) }}</small>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
 
       <div class="overview-tables">
         <article class="overview-table-card">

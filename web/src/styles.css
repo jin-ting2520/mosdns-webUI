@@ -175,3 +175,43 @@ body {
 .config-runtime-grid small { font-size: 11px; color: var(--text-color-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .config-save-bar { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding: 10px 0 14px; }
 .config-save-bar .muted { margin-right: auto; }
+
+/* overview upstream DNS status */
+.overview-upstreams { background: var(--card-color); border: 1px solid var(--border-color); border-radius: 10px; padding: 16px 18px; box-shadow: 0 2px 8px rgba(15, 35, 60, 0.04); margin-bottom: 16px; }
+.overview-upstreams-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.overview-upstreams-head h2 { margin: 0; font-size: 16px; }
+.overview-upstreams-head p { margin: 4px 0 0; font-size: 12px; color: var(--text-color-2); }
+.overview-upstream-legend { margin: 8px 0 0; font-size: 12px; line-height: 1.65; color: var(--text-color-2); }
+.upstream-group-card { border: 1px solid #e7edf3; border-radius: 8px; overflow: hidden; margin-top: 12px; background: #fff; }
+.upstream-group-disabled { opacity: .88; }
+.upstream-group-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 10px 12px; background: #f7f9fc; border-bottom: 1px solid #e7edf3; }
+.upstream-group-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: #1f2937; font-size: 14px; }
+.upstream-group-title > .mono { color: #6b7a90; font-size: 12px; }
+.upstream-group-meta { color: var(--text-color-2); font-size: 12px; }
+.upstream-group-total { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #475569; white-space: nowrap; }
+.upstream-table { width: 100%; min-width: 900px; border-collapse: collapse; font-size: 13px; }
+.upstream-table th { text-align: left; padding: 9px 12px; color: var(--text-color-2); font-weight: 500; font-size: 12px; background: #fbfcfe; border-bottom: 1px solid #edf1f5; white-space: nowrap; }
+.upstream-table td { padding: 10px 12px; border-bottom: 1px solid #edf1f5; vertical-align: middle; color: #334155; }
+.upstream-table tr:last-child td { border-bottom: 0; }
+.upstream-table tbody tr:hover { background: #fafcff; }
+.upstream-status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-weight: 500; }
+.upstream-status .health-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #9aa7b8; margin: 0; }
+.upstream-status .health-dot.healthy { background: #1f9d55; }
+.upstream-status .health-dot.unhealthy { background: #d15252; }
+.upstream-status-healthy { color: #1f7a4b; }
+.upstream-status-unhealthy { color: #c44141; }
+.upstream-status-idle { color: #64748b; }
+.upstream-status-disabled { color: #8b96a5; }
+.upstream-status-removed { color: #b26a00; }
+.upstream-name { font-weight: 600; color: #243247; }
+.upstream-addr { margin-top: 2px; font-size: 12px; color: #5d6b82; word-break: break-all; }
+.upstream-config { margin-top: 3px; font-size: 11px; color: #8b96a5; }
+.upstream-share { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+.upstream-share .overview-bar { width: 72px; height: 7px; flex: none; }
+.upstream-share > span:last-child { font-size: 12px; color: #64748b; }
+.upstream-sub { display: block; margin-top: 2px; font-size: 11px; color: #8b96a5; white-space: nowrap; }
+.upstream-error-text { color: #c44141; font-weight: 600; }
+@media (max-width: 760px) {
+  .overview-upstreams { padding: 14px; }
+  .upstream-group-head { align-items: flex-start; }
+}

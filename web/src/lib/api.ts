@@ -15,6 +15,48 @@ export interface UpstreamProtection { global_max_in_flight: number; default_grou
 export interface RuntimeConcurrency { in_flight: number; limit: number }
 export interface UpstreamGroupRuntime extends RuntimeConcurrency { id: string; name: string; enabled: boolean }
 export interface UpstreamRuntimeStatus { registry_version: number; global: RuntimeConcurrency; groups: UpstreamGroupRuntime[] }
+export type UpstreamHealthStatus = 'healthy' | 'unhealthy' | 'idle' | 'disabled' | 'removed'
+export interface UpstreamNodeStat {
+  tag: string
+  addr: string
+  priority: number
+  weight: number
+  timeout_ms: number
+  enable_pipeline: boolean
+  status: UpstreamHealthStatus
+  query_count: number
+  query_share: number
+  avg_latency_us: number
+  max_latency_us: number
+  error_count: number
+  error_rate: number
+  recent_query_count: number
+  recent_error_count: number
+  last_seen_at_ms: number
+  last_success_at_ms: number
+  last_error_at_ms: number
+}
+export interface UpstreamGroupStat {
+  id: string
+  name: string
+  enabled: boolean
+  mode: string
+  configured: boolean
+  in_flight: number
+  limit: number
+  query_count: number
+  query_share: number
+  upstreams: UpstreamNodeStat[]
+}
+export interface UpstreamRemovedStat extends UpstreamNodeStat { group_id: string }
+export interface UpstreamStats {
+  window_hours: number
+  updated_at_ms: number
+  total_forwarded: number
+  groups: UpstreamGroupStat[]
+  unconfigured: UpstreamRemovedStat[]
+  registry_error?: string
+}
 export interface UpstreamGroup { id: string; name: string; enabled: boolean; mode: 'race' | 'weighted' | 'failover'; concurrent: number; max_in_flight?: number | null; query_timeout_ms?: number | null; socks5?: string; bootstrap?: string; bootstrap_version: 46 | 4 | 6; upstreams: Upstream[]; ecs: { mode: 'off' | 'client_subnet' | 'fixed_subnet'; mask4: number; mask6: number; preset4?: string; preset6?: string }; cache: { enabled: boolean; size: number } }
 export interface UpstreamRegistry { schema_version: 2; version: number; expected_current_version: number; default_group_id: string; groups: UpstreamGroup[]; cache: { enabled: boolean; lazy_ttl: number; negative: { enabled: boolean; ttl: number } }; protection: UpstreamProtection }
 export interface Settings extends UpstreamProtection { cache_enabled: boolean; cache_ttl: number; negative_cache_enabled: boolean; negative_cache_ttl: number; query_retention_days: number; database_max_size_gib: number; address_family_mode: 'dual_stack' | 'prefer_ipv4' | 'prefer_ipv6' | 'ipv4_only' | 'ipv6_only'; default_upstream_group_id: string; upstream_registry_version: number; dns_listen_port: number; dns_redirect_enabled: boolean }
@@ -102,6 +144,7 @@ export const api = {
   statistic: (kind: 'domains' | 'blocked_domains' | 'clients' | 'routes' | 'rcode' | 'upstream_groups') => request<{ items: Array<{ value: string | number; query_count: number }> }>(kind === 'domains' ? '/stats/top-domains' : kind === 'blocked_domains' ? '/stats/top-blocked-domains' : kind === 'clients' ? '/stats/top-clients' : kind === 'upstream_groups' ? '/stats/upstream-groups' : `/stats/${kind}`),
   latency: () => request<{ items: LatencyPoint[] }>('/stats/latency'),
   upstreamRuntimeStatus: () => request<UpstreamRuntimeStatus>('/stats/upstream-runtime'),
+  upstreamStats: () => request<UpstreamStats>('/stats/upstreams'),
   queries: (params: QueryParams) => request<{ items: QueryEvent[]; next_cursor?: string }>(`/queries?${new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined && value !== '') as Array<[string, string]>).toString()}`),
   answerDiagnostics: (eventID: string) => request<AnswerDiagnostics>(`/queries/${encodeURIComponent(eventID)}/answer-ips`),
   rules: () => request<{ items: Rule[] }>('/rules'),

@@ -63,7 +63,7 @@ func TestPhase5DNSRoutingAndAtomicPublishing(t *testing.T) {
 	assertAnswer(t, instance.query("udp", "force.a"), "10.0.0.1")
 	assertAnswer(t, instance.query("udp", "force.b"), "10.0.0.2")
 	if groupA.queries.Load() != 1 || groupB.queries.Load() != 2 {
-		t.Fatalf("unexpected route counts group_a=%d group_b=%d", groupA.queries.Load(), groupB.queries.Load())
+		t.Fatalf("unexpected route counts group_a=%d(%v) group_b=%d(%v)", groupA.queries.Load(), groupA.requestNames(), groupB.queries.Load(), groupB.requestNames())
 	}
 
 	// 同一域名切换组后，不能读取前一个组缓存中的旧响应。
@@ -79,7 +79,7 @@ func TestPhase5DNSRoutingAndAtomicPublishing(t *testing.T) {
 	instance.flush(t, "group_b", controlToken, http.StatusOK)
 	assertAnswer(t, instance.query("udp", "flush.example"), "10.0.0.2")
 	if got := groupB.queries.Load(); got != beforeFlush+1 {
-		t.Fatalf("default cache flush did not force new upstream query: got %d want %d", got, beforeFlush+1)
+		t.Fatalf("default cache flush did not force new upstream query: got %d want %d names=%v", got, beforeFlush+1, groupB.requestNames())
 	}
 
 	// controller/query ingest 不可用时，审计 worker 的发送失败不能影响 DNS 或重建 DNS socket。
@@ -98,6 +98,8 @@ func TestPhase5DNSRoutingAndAtomicPublishing(t *testing.T) {
 				if response, err := instance.queryResult("udp", "publish.example"); err != nil || response.Rcode != dns.RcodeSuccess {
 					queryFailures.Add(1)
 				}
+				// 控制查询速率，避免把 CI runner 压满后由调度延迟触发 UDP 重传/超时。
+				time.Sleep(5 * time.Millisecond)
 			}
 		}
 	}()
@@ -119,6 +121,15 @@ type mockUpstream struct {
 	addr    string
 	server  *dns.Server
 	queries atomic.Int32
+	mu      sync.Mutex
+	names   []string
+	seenIDs map[uint16]struct{}
+}
+
+func (m *mockUpstream) requestNames() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.names...)
 }
 
 func newMockUpstream(t *testing.T, answer netip.Addr) *mockUpstream {
@@ -129,7 +140,20 @@ func newMockUpstream(t *testing.T, answer netip.Addr) *mockUpstream {
 	}
 	mock := &mockUpstream{addr: packetConn.LocalAddr().String()}
 	mock.server = &dns.Server{PacketConn: packetConn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, request *dns.Msg) {
-		mock.queries.Add(1)
+		// mosdns 的 UDP transport 每 1s 会重发同一个未完成查询（相同 assigned QID）。
+		// 这里按 QID 去重，只统计真实的上游查询，避免慢响应被误判为多次访问。
+		mock.mu.Lock()
+		if mock.seenIDs == nil {
+			mock.seenIDs = make(map[uint16]struct{})
+		}
+		if _, seen := mock.seenIDs[request.Id]; !seen {
+			mock.seenIDs[request.Id] = struct{}{}
+			mock.queries.Add(1)
+			if len(request.Question) > 0 {
+				mock.names = append(mock.names, request.Question[0].Name)
+			}
+		}
+		mock.mu.Unlock()
 		response := new(dns.Msg)
 		response.SetReply(request)
 		response.Answer = append(response.Answer, &dns.A{Hdr: dns.RR_Header{Name: request.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: answer.AsSlice()})
@@ -209,6 +233,7 @@ plugins:
             upstreams:
               - tag: group_a_upstream
                 addr: "udp://%s"
+                timeout_ms: 4000
             ecs:
               mode: off
             cache:
@@ -222,6 +247,7 @@ plugins:
             upstreams:
               - tag: group_b_upstream
                 addr: "udp://%s"
+                timeout_ms: 4000
             ecs:
               mode: off
             cache:
@@ -233,6 +259,11 @@ plugins:
           negative:
             enabled: true
             ttl: 30
+        protection:
+          global_max_in_flight: 2048
+          default_group_max_in_flight: 512
+          default_group_query_timeout_ms: 15000
+          overload_action: servfail
   - tag: main
     type: sequence
     args:
@@ -263,7 +294,7 @@ plugins:
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	instance := &mosdnsInstance{t: t, cmd: cmd, dnsAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(dnsPort)), apiURL: fmt.Sprintf("http://127.0.0.1:%d", apiPort), client: &http.Client{Timeout: time.Second}}
+	instance := &mosdnsInstance{t: t, cmd: cmd, dnsAddr: net.JoinHostPort("127.0.0.1", strconv.Itoa(dnsPort)), apiURL: fmt.Sprintf("http://127.0.0.1:%d", apiPort), client: &http.Client{Timeout: 5 * time.Second}}
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(os.Interrupt)
 		done := make(chan error, 1)
@@ -310,7 +341,7 @@ func (m *mosdnsInstance) query(network, name string) *dns.Msg {
 func (m *mosdnsInstance) queryResult(network, name string) (*dns.Msg, error) {
 	query := new(dns.Msg)
 	query.SetQuestion(dns.Fqdn(name), dns.TypeA)
-	response, _, err := (&dns.Client{Net: network, Timeout: time.Second}).Exchange(query, m.dnsAddr)
+	response, _, err := (&dns.Client{Net: network, Timeout: 5 * time.Second}).Exchange(query, m.dnsAddr)
 	return response, err
 }
 

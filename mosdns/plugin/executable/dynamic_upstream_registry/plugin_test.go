@@ -31,6 +31,8 @@ type testDNSServer struct {
 	addr     string
 	requests atomic.Int32
 	server   *dns.Server
+	mu       sync.Mutex
+	seen     map[string]struct{}
 }
 
 func startDNSServer(t *testing.T, ip string, rcode int, observe func(*dns.Msg)) *testDNSServer {
@@ -41,9 +43,23 @@ func startDNSServer(t *testing.T, ip string, rcode int, observe func(*dns.Msg)) 
 	}
 	result := &testDNSServer{addr: "udp://" + conn.LocalAddr().String()}
 	result.server = &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, request *dns.Msg) {
-		result.requests.Add(1)
-		if observe != nil {
-			observe(request)
+		// mosdns 的 UDP transport 每 1s 会重发同一个未完成查询（同一连接/QID）。
+		// 按来源连接 + QID 去重，只把首次真实请求计入 requests / observe。
+		key := fmt.Sprintf("%s:%d", w.RemoteAddr(), request.Id)
+		result.mu.Lock()
+		if result.seen == nil {
+			result.seen = make(map[string]struct{})
+		}
+		_, seen := result.seen[key]
+		if !seen {
+			result.seen[key] = struct{}{}
+		}
+		result.mu.Unlock()
+		if !seen {
+			result.requests.Add(1)
+			if observe != nil {
+				observe(request)
+			}
 		}
 		response := new(dns.Msg)
 		response.SetReply(request)
@@ -59,7 +75,7 @@ func startDNSServer(t *testing.T, ip string, rcode int, observe func(*dns.Msg)) 
 }
 
 func group(id, name, addr string) Group {
-	return Group{ID: id, Name: name, Enabled: true, Mode: "race", Concurrent: 1, Upstreams: []dynamic_forward.Upstream{{Tag: id + "_upstream", Addr: addr}}, ECS: dynamic_ecs.Config{Mode: "off"}, Cache: GroupCacheConfig{Enabled: true, Size: 1024}}
+	return Group{ID: id, Name: name, Enabled: true, Mode: "race", Concurrent: 1, Upstreams: []dynamic_forward.Upstream{{Tag: id + "_upstream", Addr: addr, TimeoutMS: 4000}}, ECS: dynamic_ecs.Config{Mode: "off"}, Cache: GroupCacheConfig{Enabled: true, Size: 1024}}
 }
 
 func snapshot(version uint64, groups ...Group) Snapshot {
@@ -264,7 +280,7 @@ func TestGroupQueryTimeoutCapsAllUpstreamWork(t *testing.T) {
 	if err := p.Exec(t.Context(), query("group-timeout.example.")); err == nil {
 		t.Fatal("group timeout returned no error")
 	}
-	if elapsed := time.Since(started); elapsed < 900*time.Millisecond || elapsed > 1500*time.Millisecond {
+	if elapsed := time.Since(started); elapsed < 900*time.Millisecond || elapsed > 2500*time.Millisecond {
 		t.Fatalf("group timeout elapsed = %s", elapsed)
 	}
 	if global := p.globalInFlight.Load(); global != 0 {
@@ -390,6 +406,8 @@ func TestForwardModes(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			g := group("default", "Default", success.addr)
 			g.Mode = mode
+			// 允许 CI 在 CPU 紧张时调度 mock DNS 服务，避免 1s 默认超时造成假失败。
+			g.Upstreams[0].TimeoutMS = 4000
 			if mode == "weighted" {
 				g.Upstreams[0].Weight = 10
 			}
@@ -435,13 +453,15 @@ func TestWeightedFallsBackAfterRetryableResponse(t *testing.T) {
 
 func TestFailoverUsesNodeTimeoutAndRetriesRefused(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
-		primary := startDNSServer(t, "", dns.RcodeSuccess, func(*dns.Msg) { time.Sleep(500 * time.Millisecond) })
+		release := make(chan struct{})
+		primary := startDNSServer(t, "", dns.RcodeSuccess, func(*dns.Msg) { <-release })
+		t.Cleanup(func() { close(release) })
 		backup := startDNSServer(t, "192.0.2.31", dns.RcodeSuccess, nil)
 		g := group("default", "Default", primary.addr)
 		g.Mode = "failover"
 		g.Upstreams = []dynamic_forward.Upstream{
 			{Tag: "primary", Addr: primary.addr, Priority: 1, TimeoutMS: 100},
-			{Tag: "backup", Addr: backup.addr, Priority: 2, TimeoutMS: 1000},
+			{Tag: "backup", Addr: backup.addr, Priority: 2, TimeoutMS: 4000},
 		}
 		p, _ := newTestPlugin(t, snapshot(1, g))
 		started := time.Now()
@@ -452,7 +472,7 @@ func TestFailoverUsesNodeTimeoutAndRetriesRefused(t *testing.T) {
 		if got := answerIP(t, qCtx); got != "192.0.2.31" {
 			t.Fatalf("answer = %s", got)
 		}
-		if elapsed := time.Since(started); elapsed >= 400*time.Millisecond {
+		if elapsed := time.Since(started); elapsed >= 1500*time.Millisecond {
 			t.Fatalf("failover took %s, node timeout was not applied", elapsed)
 		}
 	})

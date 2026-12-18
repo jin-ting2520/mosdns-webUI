@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref } from 'vue'
 import { NAlert, NButton, NDatePicker, NInput, NModal, NPopover, NSelect, NSwitch, NTooltip } from 'naive-ui'
 import { CircleHelp, Clock, Database, Globe2, Monitor, Server, Timer } from '@lucide/vue'
 import { api, eventStream, type AnswerDiagnostics, type ApiError, type QueryEvent, type QueryParams, type QueryResultClass, type Rule, type UpstreamGroup } from '@/lib/api'
@@ -40,6 +40,12 @@ const hasHorizontalScroll = ref(false)
 const filters = reactive({ client_ip: '', qname: '', qname_match: 'contains', qtype: '', rcode: '', result_class: '', route: '', route_source: '', upstream_group: '', upstream_tag: '', protocol: '', cache_hit: '' })
 let stream: EventSource | undefined
 let tableResizeObserver: ResizeObserver | undefined
+let liveBuffer: QueryEvent[] = []
+let liveFlushTimer: number | undefined
+let pageActive = true
+let wasDeactivated = false
+const MAX_LIVE_ROWS = 300
+const LIVE_FLUSH_INTERVAL_MS = 250
 
 const routeOptions = [{ label: '全部路由类型', value: '' }, { label: '转发', value: 'forward' }, { label: '本地解析', value: 'local' }, { label: '拦截', value: 'block' }]
 const booleanOptions = [{ label: '不限', value: '' }, { label: '是', value: 'true' }, { label: '否', value: 'false' }]
@@ -113,9 +119,51 @@ function updateTopScrollbar() {
 }
 function syncTableScroll() { if (tableScroller.value && topScroller.value) tableScroller.value.scrollLeft = topScroller.value.scrollLeft }
 function syncTopScroll() { if (tableScroller.value && topScroller.value) topScroller.value.scrollLeft = tableScroller.value.scrollLeft }
-function closeStream() { stream?.close(); stream = undefined; streamState.value = '已断开' }
-function insertLive(event: QueryEvent) { if (rows.value.some((row) => row.event_id === event.event_id)) return; rows.value = [event, ...rows.value].slice(0, 300) }
+function cancelLiveFlush() {
+  if (liveFlushTimer !== undefined) window.clearTimeout(liveFlushTimer)
+  liveFlushTimer = undefined
+  liveBuffer = []
+}
+function closeStream() {
+  stream?.close()
+  stream = undefined
+  cancelLiveFlush()
+  streamState.value = '已断开'
+}
+function flushLive() {
+  if (!liveBuffer.length) return
+  const incoming = liveBuffer
+  liveBuffer = []
+  const seen = new Set(rows.value.map((row) => row.event_id))
+  const unique: QueryEvent[] = []
+  for (const event of incoming) {
+    if (seen.has(event.event_id)) continue
+    seen.add(event.event_id)
+    unique.push(event)
+  }
+  if (!unique.length) return
+  // SSE 按时间顺序到达；倒序后插入到列表最前面。
+  rows.value = [...unique.reverse(), ...rows.value].slice(0, MAX_LIVE_ROWS)
+}
+function enqueueLive(event: QueryEvent) {
+  if (paused.value) {
+    pending.value = [...pending.value, event].slice(-MAX_LIVE_ROWS)
+    return
+  }
+  liveBuffer.push(event)
+  // 将大量 SSE 事件合并为最多每 250ms 一次 DOM 更新，避免从后台恢复时卡死。
+  if (liveFlushTimer === undefined) {
+    liveFlushTimer = window.setTimeout(() => {
+      liveFlushTimer = undefined
+      flushLive()
+    }, LIVE_FLUSH_INTERVAL_MS)
+  }
+}
 function startStream() {
+  if (document.hidden || !pageActive) {
+    streamState.value = '已暂停（页面不可见）'
+    return
+  }
   closeStream()
   streamState.value = '连接中'
   stream = eventStream(params())
@@ -123,9 +171,11 @@ function startStream() {
   stream.onerror = () => { streamState.value = '重连中' }
   stream.addEventListener('connected', () => { streamState.value = '已连接' })
   stream.addEventListener('query', (message) => {
-    const event = JSON.parse((message as MessageEvent).data) as QueryEvent
-    if (paused.value) { pending.value = [...pending.value, event].slice(-300); return }
-    insertLive(event)
+    try {
+      enqueueLive(JSON.parse((message as MessageEvent).data) as QueryEvent)
+    } catch {
+      // 忽略无法解析的 SSE 消息，避免中断实时流。
+    }
   })
 }
 async function load(nextCursor = '') {
@@ -149,7 +199,13 @@ async function loadUpstreamGroups() {
 }
 async function applyFilters() { pending.value = []; await load(); if (live.value) startStream() }
 function toggleLive(enabled: boolean) { if (enabled) startStream(); else closeStream() }
-function togglePaused(value: boolean) { if (!value && pending.value.length) { for (const event of pending.value) insertLive(event); pending.value = [] } }
+function togglePaused(value: boolean) {
+  if (!value && pending.value.length) {
+    liveBuffer.push(...pending.value)
+    pending.value = []
+    flushLive()
+  }
+}
 function saveFilter() {
   saveFilterLabel.value = selectedSaved.value ?? ''
   showSaveFilter.value = true
@@ -207,9 +263,33 @@ onMounted(async () => {
   tableResizeObserver = new ResizeObserver(updateTopScrollbar)
   if (tableScroller.value) tableResizeObserver.observe(tableScroller.value)
   if (queriesTable.value) tableResizeObserver.observe(queriesTable.value)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
 })
-onActivated(() => { void loadUpstreamGroups().catch((e) => notify.error(e instanceof Error ? e.message : '无法加载上游组筛选项')) })
-onBeforeUnmount(() => { closeStream(); tableResizeObserver?.disconnect() })
+function handleVisibilityChange() {
+  if (!pageActive || !live.value) return
+  if (document.hidden) closeStream()
+  else startStream()
+}
+onActivated(() => {
+  pageActive = true
+  void loadUpstreamGroups().catch((e) => notify.error(e instanceof Error ? e.message : '无法加载上游组筛选项'))
+  if (wasDeactivated) {
+    wasDeactivated = false
+    void load()
+  }
+  if (live.value) startStream()
+})
+onDeactivated(() => {
+  pageActive = false
+  wasDeactivated = true
+  closeStream()
+})
+onBeforeUnmount(() => {
+  pageActive = false
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
+  closeStream()
+  tableResizeObserver?.disconnect()
+})
 </script>
 
 <template>

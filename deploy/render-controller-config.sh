@@ -4,6 +4,7 @@ set -euo pipefail
 profile=${1:?profile is required}
 output=${2:?output path is required}
 root=$(dirname "$(dirname "$0")")
+export CONTROLLER_BASE_PATH="${CONTROLLER_BASE_PATH:-}"
 
 case "$profile" in
   compose)
@@ -22,4 +23,4 @@ case "$profile" in
 esac
 
 mkdir -p "$(dirname "$output")"
-envsubst '$CONTROLLER_PUBLIC_LISTEN $CONTROLLER_INTERNAL_LISTEN $CONTROLLER_DB_PATH $CONTROLLER_MOSDNS_BASE_URL $CONTROLLER_MOSDNS_TOKEN_FILE $CONTROLLER_SECURE_COOKIE' < "$root/deploy/controller/config.yaml.tmpl" > "$output"
+envsubst '$CONTROLLER_PUBLIC_LISTEN $CONTROLLER_INTERNAL_LISTEN $CONTROLLER_DB_PATH $CONTROLLER_MOSDNS_BASE_URL $CONTROLLER_MOSDNS_TOKEN_FILE $CONTROLLER_SECURE_COOKIE $CONTROLLER_BASE_PATH' < "$root/deploy/controller/config.yaml.tmpl" > "$output"

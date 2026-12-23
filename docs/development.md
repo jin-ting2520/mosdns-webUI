@@ -32,6 +32,7 @@
 - `controller/internal/netredirect`：可选的 53 端口 nftables 重定向管理（独立 `mosdns_redirect` 表），由系统设置开关控制；需要 `CAP_NET_ADMIN` 和主机 `nft`。
 - 优选 IP 应用（`ippref`）：通过 `yaml.Node` 在现有 mosdns 配置中注入/替换 `ip_set` + `ip_pref_blackhole` 插件块，并确保 `forward_routes` 在 `dynamic_upstreams` 之后、`accept` 之前调用 hook；生成块必须放在 `forward_routes` 定义之前，否则 sequence 初始化时无法解析插件引用。应用走 controller 的配置版本/热重载链路，清除时写回空序列。
 - 监听端口变更：`config_manager` 新增 write-only `/write`（只写文件不热重载），controller 用它写入新的 `udp_server`/`tcp_server` 监听端口并提示重启；热重载链路继续拒绝监听变更。WebUI「重启 mosdns」通过 `internal/systemctl` 执行 `systemctl restart mosdns`，二进制安装会写入 polkit 规则允许 `mosdns-controller` 用户仅管理该 unit。
+- 子路径部署：controller 的 `web.base_path` 支持把 WebUI/API 挂载在 `/mosdns` 等前缀下；前端构建使用相对资源路径并从 `<base>` 推导路由与 API 前缀，controller 注入 `<base>` 并剥离请求前缀。反向代理需将带前缀的原始路径转发到 controller，SSE 路径需关闭代理缓冲。
 - 规则执行顺序：路由规则与路由订阅绑定共用唯一 priority；`validateRoutePriorityUnique` / `validateBinding` 在发布前检查冲突，前端也会自动推荐下一个可用值并阻止重复。
 - 首页统计：`Summary` 增加最近 60 秒 QPS，`Latency` 返回每小时拦截/缓存命中数，`Top("blocked_domains")` 提供拦截域名 Top10；前端概览页按 luci-app-mosdns 风格渲染卡片和 Top 列表。
 - 订阅文本解析兼容 hosts 与 Adblock 语法（`||domain^`、`@@` 例外跳过、`0.0.0.0 domain`），便于直接使用常见广告过滤源。

@@ -23,9 +23,14 @@ install -m 0755 "${package_dir}/bin/controller" /usr/local/bin/controller
 if [[ ! -f /etc/mosdns-manager/mosdns/config.yaml ]]; then
   install -o root -g mosdns-manager -m 0660 "${package_dir}/etc/mosdns/config.yaml" /etc/mosdns-manager/mosdns/config.yaml
 else
-  install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/mosdns/config.yaml" /etc/mosdns-manager/mosdns/config.yaml.new
+install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/mosdns/config.yaml" /etc/mosdns-manager/mosdns/config.yaml.new
 fi
-install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/controller/config.yaml" /etc/mosdns-manager/controller.yaml
+# 保留已有 controller 配置（含 web.base_path、监听地址等站点定制）；升级时写 .new。
+if [[ ! -f /etc/mosdns-manager/controller.yaml ]]; then
+  install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/controller/config.yaml" /etc/mosdns-manager/controller.yaml
+else
+  install -o root -g mosdns-manager -m 0640 "${package_dir}/etc/controller/config.yaml" /etc/mosdns-manager/controller.yaml.new
+fi
 install -m 0644 "${package_dir}/systemd/mosdns.service" /etc/systemd/system/mosdns.service
 install -m 0644 "${package_dir}/systemd/mosdns-controller.service" /etc/systemd/system/mosdns-controller.service
 # Allow the controller user to restart only mosdns.service (WebUI restart button).

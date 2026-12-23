@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { appBase } from '@/lib/base'
 
 import OverviewPage from '@/pages/OverviewPage.vue'
 import LoginPage from '@/pages/LoginPage.vue'
@@ -16,7 +17,7 @@ import GeoDataPage from '@/pages/GeoDataPage.vue'
 import { useAuthStore } from '@/stores/auth'
 
 const router = createRouter({
-  history: createWebHistory(),
+  history: createWebHistory(appBase),
   routes: [
     { path: '/login', name: 'login', component: LoginPage, meta: { public: true } },
     { path: '/setup', name: 'setup', component: SetupPage, meta: { public: true } },

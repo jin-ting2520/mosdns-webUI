@@ -41,6 +41,36 @@ func testAppWithClient(t *testing.T, client mosdnsclient.Client) *App {
 	return application
 }
 
+func TestPublicBasePathHandler(t *testing.T) {
+	var seenPath string
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(r.URL.Path))
+	})
+	handler := publicBasePathHandler("/mosdns", next)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/mosdns/api/v1/auth/me?x=1", nil))
+	if recorder.Code != http.StatusOK || seenPath != "/api/v1/auth/me" || recorder.Body.String() != "/api/v1/auth/me" {
+		t.Fatalf("stripped request: status=%d seen=%q body=%q", recorder.Code, seenPath, recorder.Body.String())
+	}
+
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/mosdns?x=1", nil))
+	if recorder.Code != http.StatusPermanentRedirect || recorder.Header().Get("Location") != "/mosdns/?x=1" {
+		t.Fatalf("redirect: status=%d location=%q", recorder.Code, recorder.Header().Get("Location"))
+	}
+
+	for _, target := range []string{"/", "/api/v1/auth/me", "/mosdnsx"} {
+		recorder = httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusNotFound {
+			t.Fatalf("outside prefix %q: status=%d", target, recorder.Code)
+		}
+	}
+}
+
 func TestSettingsAPIUsesRegistrySnapshot(t *testing.T) {
 	var tags []string
 	registry := mosdnsclient.RegistrySnapshot{SchemaVersion: 2, Version: 1, DefaultGroupID: "default_dns", Groups: []mosdnsclient.UpstreamGroup{{ID: "default_dns", Name: "Default", Enabled: true, Mode: "race", Concurrent: 1, Upstreams: []mosdnsclient.Upstream{{Tag: "default", Addr: "https://dns.example/dns-query"}}, ECS: mosdnsclient.ECSConfig{Mode: "off", Mask4: 24, Mask6: 48}, Cache: mosdnsclient.GroupCacheConfig{Enabled: true, Size: 1024}}}, Cache: mosdnsclient.RegistryCacheConfig{Enabled: true, Negative: mosdnsclient.NegativeCacheConfig{Enabled: true, TTL: 30}}, Protection: mosdnsclient.ProtectionConfig{GlobalMaxInFlight: 1000, DefaultGroupMaxInFlight: 100, DefaultGroupQueryTimeoutMS: 2000, OverloadAction: "servfail"}}

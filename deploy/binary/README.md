@@ -24,6 +24,6 @@ curl -fsS http://127.0.0.1:8080/health/ready
 
 WebUI「mosdns 配置」页可修改 mosdns 监听端口，并可开启 53→自定义端口的 nftables 重定向（适用于 53 被 Clash/systemd-resolved 占用的情况）。重定向需要主机安装 `nftables`；`mosdns-controller.service` 已授予 `CAP_NET_ADMIN`。修改监听端口后可以使用页面上的「重启 mosdns」按钮，或手动执行 `systemctl restart mosdns`；安装脚本会写入 polkit 规则，仅允许 `mosdns-controller` 用户重启 `mosdns.service`。
 
-安装程序不会覆盖已有 token，但会覆盖二进制、配置、规则和 systemd 文件。升级前应备份 `/etc/mosdns-manager`、`/var/lib/mosdns` 和 `/var/lib/mosdns-controller`。需要自行构建部署包时，可执行 `make binary-package`；生成文件位于 `deploy/binary/mosdns-manager-<os>-<arch>.tar.gz`。
+安装程序不会覆盖已有 token、`/etc/mosdns-manager/mosdns/config.yaml` 和 `/etc/mosdns-manager/controller.yaml`（升级时新配置写为同目录 `.new` 文件），但会覆盖二进制、内置规则和 systemd 文件。升级前应备份 `/etc/mosdns-manager`、`/var/lib/mosdns` 和 `/var/lib/mosdns-controller`。需要自行构建部署包时，可执行 `make binary-package`；生成文件位于 `deploy/binary/mosdns-manager-<os>-<arch>.tar.gz`。
 
 管理员无法登录时，按[运维手册的重置密码流程](../../docs/operations.md#重置管理员密码)执行 `controller reset-password`。该命令从标准输入读取新密码，并会撤销该管理员已有的所有 Session。

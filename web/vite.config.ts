@@ -7,6 +7,9 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
 
   return {
+    // 使用相对资源路径，配合 controller 注入的 <base href="/前缀/">，
+    // 同一份构建产物既可部署在根路径，也可部署在 /mosdns/ 等子路径。
+    base: './',
     plugins: [vue()],
     resolve: {
       alias: {

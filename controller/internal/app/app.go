@@ -171,8 +171,39 @@ func (a *App) PublicHandler() http.Handler {
 			protected.Post("/ip-pref/applied/{kind}/clear", a.requireCSRF(a.clearIPPrefApplied))
 		})
 	})
-	r.Handle("/*", web.Handler())
-	return r
+	r.Handle("/*", web.Handler(a.config.Web.BasePath))
+	if a.config.Web.BasePath == "" {
+		return r
+	}
+	return publicBasePathHandler(a.config.Web.BasePath, r)
+}
+
+// publicBasePathHandler 允许管理面挂载在 /mosdns 等子路径：
+// 前缀外的请求返回 404；精确前缀重定向到带斜杠路径；其余请求剥离前缀后交给原路由。
+func publicBasePathHandler(basePath string, next http.Handler) http.Handler {
+	prefix := strings.TrimRight(basePath, "/")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == prefix:
+			target := prefix + "/"
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusPermanentRedirect)
+			return
+		case strings.HasPrefix(r.URL.Path, prefix+"/"):
+			clone := r.Clone(r.Context())
+			u := *r.URL
+			u.Path = strings.TrimPrefix(r.URL.Path, prefix)
+			u.RawPath = ""
+			clone.URL = &u
+			next.ServeHTTP(w, clone)
+			return
+		default:
+			http.NotFound(w, r)
+			return
+		}
+	})
 }
 func (a *App) InternalHandler() http.Handler {
 	r := chi.NewRouter()

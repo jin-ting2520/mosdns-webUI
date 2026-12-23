@@ -94,6 +94,7 @@ make local-up   # 或分别在两个终端执行 make local-mosdns / make local-
 - **上游 HTTP/3**：仅 `https://`（DoH）可开启 `enable_http3`。开启前 controller 使用本组引导 DNS 解析上游域名并实际发送 HTTP/3 探测，成功后才允许开启；HTTP/3 基于 UDP，不经过 SOCKS5 代理。
 - **HTTP/3 使用建议**：默认保持 TCP DoH（HTTP/2）；H3 可能受 UDP QoS、丢包或运营商干扰影响，仅在探测通过且实测稳定时对直连上游开启，海外经 SOCKS5 的上游开启 H3 会绕过代理。
 - **实时查询流**：离开查询页或标签页隐藏时自动断开 SSE，重新可见时恢复并批量刷新；避免长时间后台积压导致浏览器卡顿。
+- **子路径部署**：controller 支持 `web.base_path`（例如 `/mosdns`）。配置后 WebUI 资源使用相对路径、路由与 API 自动带前缀，并只接受带该前缀的请求；反向代理需把 `/<前缀>` 的**原始路径**转发给 controller（如 nginx `location /mosdns { proxy_pass http://127.0.0.1:8080; proxy_buffering off; }`）。留空则保持根路径部署。
 - **密钥与安全**：`deploy/secrets/mosdns_control_token`、管理员密码等不得提交到仓库；外部订阅与数据源 URL 有公网地址与端口限制（SSRF 防护）。
 
 ## 文档索引

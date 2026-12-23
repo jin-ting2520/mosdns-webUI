@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,9 @@ type Config struct {
 		TokenFile string `yaml:"token_file"`
 	} `yaml:"mosdns"`
 	Web struct {
+		// BasePath 是 WebUI 与 API 的反向代理挂载前缀（如 /mosdns），默认根路径。
+		// 前端资源使用相对路径，controller 在 index.html 注入 <base> 并剥离该前缀。
+		BasePath      string        `yaml:"base_path"`
 		SecureCookie  bool          `yaml:"secure_cookie"`
 		SessionTTL    time.Duration `yaml:"-"`
 		SessionTTLRaw string        `yaml:"session_ttl"`
@@ -86,6 +90,7 @@ func applyEnv(c *Config) error {
 	setString("CONTROLLER_MOSDNS_BASE_URL", &c.Mosdns.BaseURL)
 	setString("CONTROLLER_MOSDNS_TOKEN_FILE", &c.Mosdns.TokenFile)
 	setString("CONTROLLER_SESSION_TTL", &c.Web.SessionTTLRaw)
+	setString("CONTROLLER_BASE_PATH", &c.Web.BasePath)
 	setString("CONTROLLER_HTTP_TIMEOUT", &c.HTTP.TimeoutRaw)
 	if err := setBool("CONTROLLER_SECURE_COOKIE", &c.Web.SecureCookie); err != nil {
 		return err
@@ -146,7 +151,25 @@ func (c *Config) Validate() error {
 	if c.HTTP.MaxBodyBytes <= 0 || c.HTTP.MaxBodyBytes > 64<<20 {
 		return errors.New("http.max_body_bytes must be between 1 and 67108864")
 	}
+	basePath, err := normalizeBasePath(c.Web.BasePath)
+	if err != nil {
+		return err
+	}
+	c.Web.BasePath = basePath
 	return nil
+}
+
+// normalizeBasePath 接受空字符串或 "/" 表示根路径，或像 /mosdns 这样的单级/多级前缀。
+func normalizeBasePath(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	raw = strings.TrimRight(raw, "/")
+	if raw == "" {
+		return "", nil
+	}
+	if !strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, "?#") || path.Clean(raw) != raw || strings.Contains(raw, "//") {
+		return "", fmt.Errorf("web.base_path must be empty or a clean absolute path without query, got %q", raw)
+	}
+	return raw, nil
 }
 
 // parseTrustedProxies 把配置中的 CIDR/单 IP 解析为运行期前缀集合。

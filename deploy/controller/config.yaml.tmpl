@@ -21,6 +21,9 @@ rules:
   subscription_allow_private: false
 
 web:
+  # WebUI/API 挂载前缀；根路径部署留空。设置为 /mosdns 时需让反向代理把
+  # /mosdns 前缀转发到本服务（端口不变），页面资源与 API 会自动带此前缀。
+  base_path: "${CONTROLLER_BASE_PATH}"
   # HTTPS 反向代理或 TLS 直连时应设为 true。
   secure_cookie: ${CONTROLLER_SECURE_COOKIE}
   session_ttl: "24h"

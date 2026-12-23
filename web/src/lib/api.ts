@@ -1,3 +1,5 @@
+import { appUrl } from './base'
+
 export interface ApiError extends Error { code?: string; status?: number }
 interface Envelope<T> { data: T }
 
@@ -89,7 +91,7 @@ async function request<T>(path: string, init: RequestInit = {}, retryCSRF = true
   headers.set('Accept', 'application/json')
   if (init.body && !(init.body instanceof FormData)) headers.set('Content-Type', 'application/json')
   if (csrfToken && !['GET', 'HEAD'].includes(init.method ?? 'GET')) headers.set('X-CSRF-Token', csrfToken)
-  const response = await fetch(`/api/v1${path}`, { ...init, headers, credentials: 'same-origin' })
+  const response = await fetch(appUrl(`api/v1${path}`), { ...init, headers, credentials: 'same-origin' })
   const body = await response.json().catch(() => ({})) as { data?: T; error?: { code?: string; message?: string } }
   if (!response.ok) {
     const error = new Error(body.error?.message ?? '请求失败') as ApiError
@@ -214,7 +216,7 @@ export const api = {
   ipPrefApplied: () => request<Record<string, IPPrefAppliedState>>('/ip-pref/applied'),
   clearIPPrefApplied: (kind: 'cloudflare' | 'github') => request<IPPrefApplyOutcome>(`/ip-pref/applied/${kind}/clear`, { method: 'POST', body: '{}' }),
   async downloadIPPrefExport(id: number, format: 'csv' | 'hosts' | 'json'): Promise<Blob> {
-    const response = await fetch(`/api/v1/ip-pref/runs/${id}/export?format=${format}`, { credentials: 'include' })
+    const response = await fetch(appUrl(`api/v1/ip-pref/runs/${id}/export?format=${format}`), { credentials: 'include' })
     if (!response.ok) {
       let message = `导出失败（HTTP ${response.status}）`
       try { const payload = await response.json() as { error?: { message?: string } }; if (payload.error?.message) message = payload.error.message } catch { /* ignore */ }
@@ -224,4 +226,4 @@ export const api = {
   },
 }
 
-export function eventStream(params: QueryParams = {}) { const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined && value !== '') as Array<[string, string]>); return new EventSource(`/api/v1/queries/stream?${query.toString()}`, { withCredentials: true }) }
+export function eventStream(params: QueryParams = {}) { const query = new URLSearchParams(Object.entries(params).filter(([, value]) => value !== undefined && value !== '') as Array<[string, string]>); return new EventSource(appUrl(`api/v1/queries/stream?${query.toString()}`), { withCredentials: true }) }

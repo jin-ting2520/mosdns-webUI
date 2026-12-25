@@ -23,6 +23,21 @@ const kindMeta = {
   github: { label: 'GitHub Hosts 优化', source: 'ip-pref:github', hint: '通过 DoH 解析 GitHub 域名并做 TCP + TLS 证书校验测速，为每个域名选出最快 IP；应用时通过 black_hole 按域名改写响应 IP。' },
 }
 
+// 预设下载测速地址筛选自 XIU2/CloudflareSpeedTest 文档与社区公益列表
+// （github.com/XIU2/CloudflareSpeedTest/discussions/490），均为 Cloudflare CDN
+// 上的 https 直链，并已在本机实测可访问。第三方公益地址可能随时失效或限速。
+const CUSTOM_TEST_URL = '__custom__'
+const testUrlPresets = [
+  { label: 'Cloudflare 官方 · 8 MB（推荐）', value: 'https://speed.cloudflare.com/__down?bytes=8388608' },
+  { label: 'Cloudflare 官方 · 约 95 MB', value: 'https://speed.cloudflare.com/__down?bytes=99999999' },
+  { label: 'Parallels CDN · 约 200 MB（Cloudflare）', value: 'https://download.parallels.com/desktop/v15/15.1.5-47309/ParallelsDesktop-15.1.5-47309.dmg' },
+  { label: 'Parallels CDN · 约 317 MB（Cloudflare）', value: 'https://download.parallels.com/desktop/v17/17.1.1-51537/ParallelsDesktop-17.1.1-51537.dmg' },
+  { label: 'OpenBSD 7.7 CDN · 约 483 MB（Cloudflare）', value: 'https://cloudflare.cdn.openbsd.org/pub/OpenBSD/7.7/amd64/base77.tgz' },
+  { label: 'poorhub · 约 138 MB（社区公益）', value: 'https://speedtest.poorhub.pro/cf.7z' },
+  { label: '178965 · 100 MB（社区公益）', value: 'https://down2.178965.xyz/download/100MB.zip' },
+]
+const testUrlOptions = computed(() => [...testUrlPresets, { label: '自定义链接…', value: CUSTOM_TEST_URL }])
+
 const profile = computed<IPPrefKindConfig | null>(() => (config.value ? config.value[activeKind.value] : null))
 const filteredRuns = computed(() => runs.value.filter((run) => run.kind === activeKind.value))
 const activeApplied = computed(() => applied.value[activeKind.value])
@@ -42,6 +57,38 @@ const dohText = computed({
   get: () => profile.value?.doh_endpoints?.join('\n') ?? '',
   set: (value: string) => updateProfile('doh_endpoints', splitLines(value)),
 })
+const testUrlChoice = computed({
+  get: () => {
+    const url = profile.value?.test_url ?? ''
+    return testUrlPresets.some((preset) => preset.value === url) ? url : CUSTOM_TEST_URL
+  },
+  set: (value: string) => {
+    if (value === CUSTOM_TEST_URL) {
+      if (testUrlPresets.some((preset) => preset.value === (profile.value?.test_url ?? ''))) updateProfile('test_url', '')
+      return
+    }
+    updateProfile('test_url', value)
+  },
+})
+const customTestUrl = computed({
+  get: () => {
+    const url = profile.value?.test_url ?? ''
+    return testUrlPresets.some((preset) => preset.value === url) ? '' : url
+  },
+  set: (value: string) => updateProfile('test_url', value),
+})
+
+function testUrlError(value?: string): string {
+  const raw = (value ?? '').trim()
+  if (!raw) return '请选择预设或填写自定义下载测速 URL'
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol !== 'https:' || !parsed.hostname) return '下载测速 URL 必须是 https:// 开头的有效地址'
+  } catch {
+    return '下载测速 URL 格式无效'
+  }
+  return ''
+}
 
 function splitLines(value: string): string[] { return value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean) }
 function updateProfile<K extends keyof IPPrefKindConfig>(field: K, value: IPPrefKindConfig[K]) {
@@ -80,6 +127,8 @@ watch(activeKind, async (kind) => {
 
 async function save() {
   if (!config.value) return
+  const urlError = testUrlError(config.value.cloudflare.test_url)
+  if (urlError) { notify.error(urlError, '下载测速 URL 无效'); return }
   saving.value = true
   try {
     config.value = await api.updateIPPrefConfig(config.value)
@@ -218,7 +267,13 @@ onUnmounted(() => { if (pollTimer) window.clearTimeout(pollTimer) })
         <label>自动刷新间隔（小时）<NInputNumber :value="intervalHours" :min="0" :max="168" :step="0.5" @update:value="(value) => intervalHours = value ?? 0" /></label>
         <label v-if="activeKind === 'github'" class="ip-domain-field">需要优化的 GitHub 域名（每行一个）<NInput :value="domainsText" type="textarea" :autosize="{ minRows: 4, maxRows: 10 }" @update:value="(value) => domainsText = value" /></label>
         <label v-if="activeKind === 'cloudflare'">Cloudflare IP 段列表 URL（每行一个）<NInput :value="cidrURLsText" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" @update:value="(value) => cidrURLsText = value" /></label>
-        <label v-if="activeKind === 'cloudflare'">下载测速 Host<NInput :value="profile.test_host ?? ''" @update:value="(value) => updateProfile('test_host', value)" /></label>
+        <label v-if="activeKind === 'cloudflare'" class="ip-domain-field">
+          下载测速 URL（Cloudflare CDN 直链）
+          <NSelect v-model:value="testUrlChoice" :options="testUrlOptions" />
+          <NInput v-if="testUrlChoice === CUSTOM_TEST_URL" v-model:value="customTestUrl" placeholder="https://example.com/download.bin" />
+          <code v-if="profile.test_url" class="ip-test-url-preview">{{ profile.test_url }}</code>
+          <span class="field-hint">预设筛选自 XIU2/CloudflareSpeedTest 文档及其社区公益测速列表（均已实测返回 200，且由 Cloudflare 边缘节点提供）；第三方公益地址可能随时失效或限速，失效时请切换预设或选择「自定义链接」填写 https 直链。</span>
+        </label>
         <label v-if="activeKind === 'github'">DoH 解析端点（每行一个）<NInput :value="dohText" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" @update:value="(value) => dohText = value" /></label>
         <label v-if="activeKind === 'github'">可选 hosts 数据源 URL（GitHub520 等，可留空；不内置第三方数据）<NInput :value="profile.hosts_url ?? ''" placeholder="https://example.com/hosts" @update:value="(value) => updateProfile('hosts_url', value)" /></label>
         <label>并发探测数<NInputNumber :value="profile.concurrent" :min="1" :max="256" @update:value="(value) => updateProfile('concurrent', value ?? 32)" /></label>

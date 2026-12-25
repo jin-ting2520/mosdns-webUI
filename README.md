@@ -12,7 +12,7 @@
 - **上游 DNS**：多上游组（竞速 / 加权 / 主备），组级缓存、否定缓存、ECS、引导 DNS；支持 `enable_pipeline` 管线复用探测与 `enable_http3`（DoH3/QUIC，开启前实际探测）。
 - **查询与统计**：SQLite 统计与查询审计、SSE 实时查询日志（切页/标签页隐藏自动停流并批量更新）、应答 A/AAAA 详情；运行概览新增「上游 DNS 状态」（健康状态、查询数、占比、平均/峰值延时、错误率、最近成功）。
 - **配置与安全**：全参数 mosdns 配置中心（schema 表单、YAML 高级模式、校验、热重载、历史回滚）；管理员 session、CSRF、内部 Bearer Token；非 root 容器与 systemd 部署。
-- **网络加速与数据库**：Cloudflare 优选 IP（TCP/下载测速，`ip_set + black_hole` 改写）、GitHub hosts 优选；GeoIP/GeoSet 每日自动更新及镜像探测。
+- **网络加速与数据库**：Cloudflare 优选 IP（TCP/下载测速，支持预设/自定义测速 URL，`ip_set + black_hole` 改写）、GitHub hosts 优选；GeoIP/GeoSet 每日自动更新及镜像探测。
 
 ## 项目截图
 

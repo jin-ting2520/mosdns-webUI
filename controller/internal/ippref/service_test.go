@@ -14,6 +14,9 @@ func TestNormalizeConfigDefaultsAndValidation(t *testing.T) {
 	if cfg.Cloudflare.TopN <= 0 || cfg.Cloudflare.TCPTimeoutMS <= 0 || len(cfg.Cloudflare.CIDRURLs) != 2 {
 		t.Fatalf("cloudflare defaults = %+v", cfg.Cloudflare)
 	}
+	if cfg.Cloudflare.TestURL != "https://speed.cloudflare.com/__down?bytes=8388608" || cfg.Cloudflare.TestHost != "speed.cloudflare.com" || cfg.Cloudflare.TestPath != "/__down?bytes=8388608" {
+		t.Fatalf("cloudflare test url defaults = %+v", cfg.Cloudflare)
+	}
 	if len(cfg.GitHub.Domains) == 0 || len(cfg.GitHub.DoHEndpoints) == 0 {
 		t.Fatalf("github defaults = %+v", cfg.GitHub)
 	}
@@ -30,6 +33,55 @@ func TestNormalizeConfigDefaultsAndValidation(t *testing.T) {
 	}
 	if zero.Cloudflare.TestHost == "" || zero.Cloudflare.TopN == 0 || zero.GitHub.TopN == 0 {
 		t.Fatalf("zero config was not normalized: %+v", zero)
+	}
+	if zero.Cloudflare.TestURL != "https://speed.cloudflare.com/__down?bytes=8388608" {
+		t.Fatalf("zero config test_url = %q", zero.Cloudflare.TestURL)
+	}
+}
+
+func TestNormalizeCloudflareTestURL(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Cloudflare.TestURL = "https://cdn.example.com:8443/speed/200mb.bin?token=abc"
+	if err := normalizeConfig(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Cloudflare.TestHost != "cdn.example.com" || cfg.Cloudflare.TestPath != "/speed/200mb.bin?token=abc" || cfg.Cloudflare.Port != 8443 || cfg.Cloudflare.TestURL != "https://cdn.example.com:8443/speed/200mb.bin?token=abc" {
+		t.Fatalf("normalized URL config = %+v", cfg.Cloudflare)
+	}
+
+	// 选回默认 443 预设时必须清除之前的自定义端口。
+	cfg.Cloudflare.TestURL = "https://speed.cloudflare.com/__down?bytes=99999999"
+	if err := normalizeConfig(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Cloudflare.Port != 443 || cfg.Cloudflare.TestURL != "https://speed.cloudflare.com/__down?bytes=99999999" || cfg.Cloudflare.TestPath != "/__down?bytes=99999999" {
+		t.Fatalf("preset URL config = %+v", cfg.Cloudflare)
+	}
+
+	// 旧配置只有 TestHost/TestPath 时自动补齐 TestURL。
+	legacy := DefaultConfig()
+	legacy.Cloudflare.TestURL = ""
+	legacy.Cloudflare.TestHost = "download.parallels.com"
+	legacy.Cloudflare.TestPath = "/desktop/v17/test.dmg"
+	if err := normalizeConfig(&legacy); err != nil {
+		t.Fatal(err)
+	}
+	if legacy.Cloudflare.TestURL != "https://download.parallels.com/desktop/v17/test.dmg" {
+		t.Fatalf("legacy test_url = %q", legacy.Cloudflare.TestURL)
+	}
+
+	for _, raw := range []string{
+		"http://speed.cloudflare.com/__down?bytes=1",
+		"https://",
+		"https://user:pass@speed.cloudflare.com/__down",
+		"https://speed.cloudflare.com/__down#frag",
+		"https://speed.cloudflare.com:99999/__down",
+	} {
+		bad := DefaultConfig()
+		bad.Cloudflare.TestURL = raw
+		if err := normalizeConfig(&bad); err == nil {
+			t.Fatalf("invalid test_url %q was accepted", raw)
+		}
 	}
 }
 

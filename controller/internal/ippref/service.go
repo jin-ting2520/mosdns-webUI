@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,27 +40,28 @@ var (
 
 // KindConfig is the user-tunable configuration of one acceleration profile.
 type KindConfig struct {
-	Enabled          bool     `json:"enabled"`
-	IntervalSeconds  int      `json:"interval_seconds"`
-	Domains          []string `json:"domains"`
-	CIDRURLs         []string `json:"cidr_urls,omitempty"`
-	DoHEndpoints     []string `json:"doh_endpoints,omitempty"`
-	HostsURL         string   `json:"hosts_url,omitempty"`
-	Port             int      `json:"port"`
-	Concurrent       int      `json:"concurrent"`
-	Attempts         int      `json:"attempts"`
-	TCPTimeoutMS     int      `json:"tcp_timeout_ms"`
-	TLSTimeoutMS     int      `json:"tls_timeout_ms"`
-	DownloadTimeoutMS int     `json:"download_timeout_ms"`
-	TestHost         string   `json:"test_host,omitempty"`
-	TestPath         string   `json:"test_path,omitempty"`
-	DownloadBytes    int64    `json:"download_bytes"`
-	DownloadCount    int      `json:"download_count"`
-	TopN             int      `json:"top_n"`
-	MaxLatencyMS     float64  `json:"max_latency_ms"`
-	TTL              int      `json:"ttl"`
-	Priority         int      `json:"priority"`
-	Apply            bool     `json:"apply"`
+	Enabled           bool     `json:"enabled"`
+	IntervalSeconds   int      `json:"interval_seconds"`
+	Domains           []string `json:"domains"`
+	CIDRURLs          []string `json:"cidr_urls,omitempty"`
+	DoHEndpoints      []string `json:"doh_endpoints,omitempty"`
+	HostsURL          string   `json:"hosts_url,omitempty"`
+	Port              int      `json:"port"`
+	Concurrent        int      `json:"concurrent"`
+	Attempts          int      `json:"attempts"`
+	TCPTimeoutMS      int      `json:"tcp_timeout_ms"`
+	TLSTimeoutMS      int      `json:"tls_timeout_ms"`
+	DownloadTimeoutMS int      `json:"download_timeout_ms"`
+	TestURL           string   `json:"test_url,omitempty"`
+	TestHost          string   `json:"test_host,omitempty"`
+	TestPath          string   `json:"test_path,omitempty"`
+	DownloadBytes     int64    `json:"download_bytes"`
+	DownloadCount     int      `json:"download_count"`
+	TopN              int      `json:"top_n"`
+	MaxLatencyMS      float64  `json:"max_latency_ms"`
+	TTL               int      `json:"ttl"`
+	Priority          int      `json:"priority"`
+	Apply             bool     `json:"apply"`
 	// ResolvedCIDRs is filled by a Cloudflare run and persisted with the run so
 	// apply can build an ip_set without refetching Cloudflare ranges.
 	ResolvedCIDRs []string `json:"resolved_cidrs,omitempty"`
@@ -82,6 +85,7 @@ func DefaultConfig() Config {
 			TCPTimeoutMS:      1000,
 			TLSTimeoutMS:      2000,
 			DownloadTimeoutMS: 15000,
+			TestURL:           "https://speed.cloudflare.com/__down?bytes=8388608",
 			TestHost:          "speed.cloudflare.com",
 			TestPath:          "/__down?bytes=8388608",
 			DownloadBytes:     8 << 20,
@@ -260,10 +264,10 @@ func normalizeConfig(cfg *Config) error {
 			return fmt.Errorf("%s tls_timeout_ms must be within 100..10000", kind)
 		}
 		if profile.DownloadTimeoutMS == 0 {
-			profile.DownloadTimeoutMS = 10000
+			profile.DownloadTimeoutMS = 15000
 		}
 		if profile.DownloadTimeoutMS < 100 || profile.DownloadTimeoutMS > 60000 {
-			profile.DownloadTimeoutMS = 10000
+			profile.DownloadTimeoutMS = 15000
 		}
 		if profile.DownloadBytes <= 0 || profile.DownloadBytes > 64<<20 {
 			profile.DownloadBytes = 4 << 20
@@ -311,12 +315,52 @@ func normalizeConfig(cfg *Config) error {
 				urls = []string{defaultCloudflareV4URL, defaultCloudflareV6URL}
 			}
 			profile.CIDRURLs = urls
-			if strings.TrimSpace(profile.TestHost) == "" {
-				profile.TestHost = "speed.cloudflare.com"
+			if rawURL := strings.TrimSpace(profile.TestURL); rawURL != "" {
+				parsed, err := url.Parse(rawURL)
+				if err != nil || strings.ToLower(parsed.Scheme) != "https" || parsed.Hostname() == "" {
+					return fmt.Errorf("%s test_url must be a valid https URL", kind)
+				}
+				if parsed.User != nil {
+					return fmt.Errorf("%s test_url must not contain credentials", kind)
+				}
+				if parsed.Fragment != "" {
+					return fmt.Errorf("%s test_url must not contain a fragment", kind)
+				}
+				if port := parsed.Port(); port != "" {
+					value, err := strconv.Atoi(port)
+					if err != nil || value < 1 || value > 65535 {
+						return fmt.Errorf("%s test_url port is invalid", kind)
+					}
+					profile.Port = value
+				} else {
+					profile.Port = 443
+				}
+				profile.TestHost = parsed.Hostname()
+				profile.TestPath = parsed.RequestURI()
+				if profile.TestPath == "" {
+					profile.TestPath = "/"
+				}
+			} else {
+				if strings.TrimSpace(profile.TestHost) == "" {
+					profile.TestHost = "speed.cloudflare.com"
+				}
+				if strings.TrimSpace(profile.TestPath) == "" {
+					profile.TestPath = "/__down?bytes=8388608"
+				}
 			}
-			if strings.TrimSpace(profile.TestPath) == "" {
-				profile.TestPath = "/__down?bytes=8388608"
+			profile.TestHost = strings.TrimSpace(profile.TestHost)
+			profile.TestPath = strings.TrimSpace(profile.TestPath)
+			if !strings.HasPrefix(profile.TestPath, "/") {
+				profile.TestPath = "/" + profile.TestPath
 			}
+			// 统一回写标准 URL，供前端回显并保持与 TestHost/TestPath 一致。
+			host := profile.TestHost
+			if profile.Port != 443 {
+				host = net.JoinHostPort(host, strconv.Itoa(profile.Port))
+			} else if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+			profile.TestURL = "https://" + host + profile.TestPath
 		} else {
 			endpoints := make([]string, 0, len(profile.DoHEndpoints))
 			for _, endpoint := range profile.DoHEndpoints {
@@ -778,16 +822,16 @@ func buildAnswerRules(kind string, profile KindConfig, selected []Result) []rule
 			continue
 		}
 		out = append(out, rules.Rule{
-			Category:  "answer",
-			Action:    "static",
-			MatchType: "full",
-			Pattern:   domain,
-			Priority:  profile.Priority,
-			Comment:   "auto: ip-preference",
-			Enabled:   true,
+			Category:      "answer",
+			Action:        "static",
+			MatchType:     "full",
+			Pattern:       domain,
+			Priority:      profile.Priority,
+			Comment:       "auto: ip-preference",
+			Enabled:       true,
 			IPv4Addresses: v4,
 			IPv6Addresses: v6,
-			TTL:       uint32(profile.TTL),
+			TTL:           uint32(profile.TTL),
 		})
 	}
 	return out
@@ -1219,4 +1263,3 @@ func (s *Service) scheduleDue() {
 		}
 	}
 }
-

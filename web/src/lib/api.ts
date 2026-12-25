@@ -120,7 +120,7 @@ export interface MosdnsConfigApplyResult { version: MosdnsConfigVersion; validat
 export interface IPPrefKindConfig {
   enabled: boolean; interval_seconds: number; domains: string[]; cidr_urls?: string[]; doh_endpoints?: string[]; hosts_url?: string;
   port: number; concurrent: number; attempts: number; tcp_timeout_ms: number; tls_timeout_ms: number; download_timeout_ms: number;
-  test_host?: string; test_path?: string; download_bytes: number; download_count: number; top_n: number; max_latency_ms: number; ttl: number; priority: number; apply: boolean
+  test_url?: string; test_host?: string; test_path?: string; download_bytes: number; download_count: number; top_n: number; max_latency_ms: number; ttl: number; priority: number; apply: boolean
 }
 export interface IPPrefConfig { cloudflare: IPPrefKindConfig; github: IPPrefKindConfig }
 export interface IPPrefResult { rank: number; domain?: string; ip: string; family: number; latency_ms: number; loss: number; download_mbps?: number; tls_ok: boolean; error?: string }

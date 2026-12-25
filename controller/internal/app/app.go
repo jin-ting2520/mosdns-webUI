@@ -1946,7 +1946,7 @@ func chineseErrorMessage(code, message string) string {
 		"invalid qtype":                                          "qtype 参数无效",
 		"invalid rcode":                                          "rcode 参数无效",
 		"invalid time range":                                     "时间范围无效",
-		"qname contains requires a time range of at most 7 days": "qname contains 筛选的时间范围不能超过 7 天",
+		"qname contains requires a time range of at most 7 days": "“包含”筛选的时间范围不能超过 7 天；请缩短时间范围，或改用“精确”匹配",
 		"invalid statistic":                                      "统计类型无效",
 		"invalid credentials":                                    "凭据无效",
 		"password must be at least 8 characters":                 "密码至少需要 8 个字符",

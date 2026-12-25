@@ -46,6 +46,7 @@ let pageActive = true
 let wasDeactivated = false
 const MAX_LIVE_ROWS = 300
 const LIVE_FLUSH_INTERVAL_MS = 250
+const CONTAINS_MAX_RANGE_MS = 7 * 24 * 60 * 60 * 1000
 
 const routeOptions = [{ label: '全部路由类型', value: '' }, { label: '转发', value: 'forward' }, { label: '本地解析', value: 'local' }, { label: '拦截', value: 'block' }]
 const booleanOptions = [{ label: '不限', value: '' }, { label: '是', value: 'true' }, { label: '否', value: 'false' }]
@@ -160,6 +161,11 @@ function enqueueLive(event: QueryEvent) {
   }
 }
 function startStream() {
+  if (!ensureContainsRange()) {
+    live.value = false
+    closeStream()
+    return
+  }
   if (document.hidden || !pageActive) {
     streamState.value = '已暂停（页面不可见）'
     return
@@ -179,6 +185,7 @@ function startStream() {
   })
 }
 async function load(nextCursor = '') {
+  if (!ensureContainsRange()) return
   loading.value = true
   try {
     const page = await api.queries(params(nextCursor))
@@ -197,7 +204,21 @@ async function loadUpstreamGroups() {
   upstreamRegistryVersion.value = registry.version
   ruleUpstreamGroupID.value = registry.groups.find((group) => group.enabled && group.id === registry.default_group_id)?.id ?? registry.groups.find((group) => group.enabled)?.id ?? ''
 }
-async function applyFilters() { pending.value = []; await load(); if (live.value) startStream() }
+function ensureContainsRange(): boolean {
+  if (!filters.qname.trim() || filters.qname_match !== 'contains') return true
+  const now = Date.now()
+  if (!range.value) {
+    range.value = [now - CONTAINS_MAX_RANGE_MS, now]
+    notify.warning('“包含”匹配最多查询最近 7 天，已自动设置为最近 7 天。', '已自动限制时间范围')
+    return true
+  }
+  if (range.value[1] - range.value[0] > CONTAINS_MAX_RANGE_MS) {
+    notify.error('“包含”匹配的时间范围不能超过 7 天，请缩短时间范围，或改用“精确”匹配。', '筛选条件无效')
+    return false
+  }
+  return true
+}
+async function applyFilters() { if (!ensureContainsRange()) return; pending.value = []; await load(); if (live.value) startStream() }
 function toggleLive(enabled: boolean) { if (enabled) startStream(); else closeStream() }
 function togglePaused(value: boolean) {
   if (!value && pending.value.length) {
@@ -301,7 +322,7 @@ onBeforeUnmount(() => {
     <div class="filters query-filters">
       <div class="time-filter"><NDatePicker v-model:value="range" type="datetimerange" clearable :shortcuts="timeShortcuts" /></div>
       <NInput v-model:value="filters.client_ip" placeholder="客户端 IP" clearable />
-      <div class="domain-filter"><NInput v-model:value="filters.qname" placeholder="查询域名" clearable /><NSelect v-model:value="filters.qname_match" :options="[{ label: '包含', value: 'contains' }, { label: '精确', value: 'exact' }]" /></div>
+      <div class="domain-filter" title="“包含”匹配最多查询最近 7 天；更长范围请改用“精确”匹配"><NInput v-model:value="filters.qname" :placeholder="filters.qname_match === 'contains' ? '查询域名（包含最多 7 天）' : '查询域名（精确匹配）'" clearable /><NSelect v-model:value="filters.qname_match" :options="[{ label: '包含', value: 'contains' }, { label: '精确', value: 'exact' }]" /></div>
       <NSelect v-model:value="filters.qtype" :options="typeOptions" /><NSelect v-model:value="filters.rcode" :options="rcodeOptions" /><NSelect v-model:value="filters.result_class" :options="resultClassOptions" /><NSelect v-model:value="filters.route" :options="routeOptions" />
       <NSelect v-model:value="filters.cache_hit" :options="booleanOptions.map((item) => ({ ...item, label: item.value === '' ? '全部缓存' : `缓存${item.label}` }))" />
       <NInput v-model:value="filters.route_source" placeholder="路由来源" clearable /><NSelect v-model:value="filters.upstream_group" :options="upstreamGroupFilterOptions" /><NInput v-model:value="filters.upstream_tag" placeholder="上游标签" clearable />

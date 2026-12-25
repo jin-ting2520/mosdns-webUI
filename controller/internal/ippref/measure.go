@@ -81,8 +81,14 @@ func downloadStats(ctx context.Context, ip, serverName, path string, port int, b
 		ResponseHeaderTimeout: timeout,
 	}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, Timeout: timeout}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+serverName+path, nil)
+	// 用 context 控制整个下载预算，而不是 http.Client.Timeout。
+	// 慢速链路（例如当前网络到 Cloudflare 仅约 20-30 KB/s）通常能很快收到
+	// 响应头，但在超时前读不完 8 MiB 请求体；此时已有字节足以计算吞吐量，
+	// 不应把整个候选 IP 判为失败。
+	downloadCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := &http.Client{Transport: transport}
+	request, err := http.NewRequestWithContext(downloadCtx, http.MethodGet, "https://"+serverName+path, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -104,12 +110,19 @@ func downloadStats(ctx context.Context, ip, serverName, path string, port int, b
 	}
 	written, readErr := io.Copy(io.Discard, io.LimitReader(response.Body, limit))
 	elapsed := time.Since(started)
-	if readErr != nil && written == 0 {
-		return 0, fmt.Errorf("read download body: %w", readErr)
+	if readErr != nil {
+		if ctx.Err() != nil {
+			return 0, fmt.Errorf("read download body: %w", readErr)
+		}
+		if written == 0 {
+			return 0, fmt.Errorf("read download body: %w", readErr)
+		}
 	}
 	if elapsed <= 0 || written <= 0 {
 		return 0, fmt.Errorf("download returned no data")
 	}
+	// 若在下载预算内读到部分数据（readErr 为 context deadline），按实际
+	// 已读字节和实际耗时估算吞吐量；完整下载时则不受影响。
 	mbps = float64(written*8) / 1e6 / elapsed.Seconds()
 	return mbps, nil
 }

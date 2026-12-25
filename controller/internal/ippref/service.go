@@ -81,7 +81,7 @@ func DefaultConfig() Config {
 			Attempts:          3,
 			TCPTimeoutMS:      1000,
 			TLSTimeoutMS:      2000,
-			DownloadTimeoutMS: 10000,
+			DownloadTimeoutMS: 15000,
 			TestHost:          "speed.cloudflare.com",
 			TestPath:          "/__down?bytes=8388608",
 			DownloadBytes:     8 << 20,
